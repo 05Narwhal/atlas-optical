@@ -81,6 +81,14 @@ impl From<Error> for atlas_fs_core::error::Error {
     fn from(e: Error) -> Self {
         match e {
             Error::Unsupported(what) => atlas_fs_core::error::Error::unsupported(what),
+            Error::Transport(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+                atlas_fs_core::error::Error::AccessDenied {
+                    context: atlas_fs_core::error::IoContext::Path {
+                        op: "opening",
+                        path: "optical drive".into(),
+                    },
+                }
+            }
             Error::Transport(io) => atlas_fs_core::error::Error::io(
                 atlas_fs_core::error::IoContext::Path {
                     op: "talking to",

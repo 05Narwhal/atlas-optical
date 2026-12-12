@@ -271,6 +271,32 @@ impl State {
         self.media.map_or(0, |m| m.profile().0)
     }
 
+    /// READ DISC INFORMATION's session fields: the number of sessions (an empty last session counts, as
+    /// on a blank disc), the status of the last session (0 empty, 1 incomplete, 3 complete), and
+    /// its first and last track numbers (an empty session has the one it would write).
+    fn session_view(&self) -> (u16, u8, u16, u16) {
+        let closed = self.tracks.len() as u16;
+        if !self.sequential() {
+            return (1, 3, 1, 1);
+        }
+        if self.finalized {
+            return (self.sessions_closed, 3, self.session_first_track, closed);
+        }
+        let open_data = self.last_recorded().is_some();
+        let content = closed >= self.session_first_track || open_data;
+        let last = if open_data || !content {
+            closed + 1
+        } else {
+            closed
+        };
+        (
+            self.sessions_closed + 1,
+            u8::from(content),
+            self.session_first_track,
+            last,
+        )
+    }
+
     fn open_track_number(&self) -> u16 {
         self.tracks.len() as u16 + 1
     }
@@ -429,19 +455,12 @@ impl EmulatedDrive {
                 a[1] = 32;
                 let status = s.disc_status();
                 let erasable = u8::from(media.model() == WriteModel::Overwrite) << 4;
-                let last = if status == 1 && s.last_recorded().is_some() {
-                    1
-                } else {
-                    status
-                };
-                a[2] = erasable | (last << 2) | status;
+                let (sessions, session_status, first, last) = s.session_view();
+                a[2] = erasable | (session_status << 2) | status;
                 a[3] = 1;
-                a[4] = (s.sessions_closed + u16::from(status == 1 && s.last_recorded().is_some()))
-                    .max(1) as u8;
-                a[5] = s.session_first_track as u8;
-                a[6] = s.open_track_number().saturating_sub(u16::from(
-                    s.last_recorded().is_none() && !s.tracks.is_empty(),
-                )) as u8;
+                a[4] = sessions as u8;
+                a[5] = first as u8;
+                a[6] = last as u8;
                 put(&mut a, 20, &[0xff; 4]);
                 Ok(give(data, &a))
             }
@@ -672,7 +691,12 @@ impl EmulatedDrive {
                         s.sessions_closed += 1;
                         s.session_first_track = s.open_track_number();
                     }
-                    5 => s.finalized = true,
+                    5 => {
+                        if s.tracks.len() as u16 >= s.session_first_track {
+                            s.sessions_closed += 1;
+                        }
+                        s.finalized = true;
+                    }
                     _ => {}
                 }
                 let _ = media;

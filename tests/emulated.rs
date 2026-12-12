@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use atlas_fs_core::io::block::BlockSource;
 use atlas_optical::emu::{EmulatedDrive, Survive};
-use atlas_optical::mmc::{Close, DiscStatus, SECTOR};
+use atlas_optical::mmc::{Close, DiscStatus, SECTOR, SessionStatus};
 use atlas_optical::sense::key;
 use atlas_optical::{Drive, Error, Media, Ready};
 
@@ -96,10 +96,26 @@ fn without_padding_the_address_is_where_the_host_stopped() {
 #[test]
 fn closing_and_finalizing_change_what_the_drive_reports() {
     let (_emu, drive) = dvd_plus_r();
+    // A blank disc has one session, empty, whose one track is the blank one.
+    let d = drive.disc_info().unwrap();
+    assert_eq!(
+        (d.status, d.last_session, d.sessions),
+        (DiscStatus::Empty, SessionStatus::Empty, 1)
+    );
+    assert_eq!(
+        (d.last_session_first_track, d.last_session_last_track),
+        (1, 1)
+    );
     drive.write(0, &data(32, 1)).unwrap();
     drive.close(Close::Track(1)).unwrap();
     let st = drive.state().unwrap();
     assert_eq!(st.disc.as_ref().unwrap().status, DiscStatus::Incomplete);
+    let d = st.disc.as_ref().unwrap();
+    assert_eq!((d.last_session, d.sessions), (SessionStatus::Incomplete, 1));
+    assert_eq!(
+        (d.last_session_first_track, d.last_session_last_track),
+        (1, 1)
+    );
     assert_eq!(
         st.label(),
         format!(
@@ -109,11 +125,34 @@ fn closing_and_finalizing_change_what_the_drive_reports() {
     );
     drive.write(32, &data(16, 2)).unwrap();
     drive.close(Close::Session).unwrap();
-    assert_eq!(drive.disc_info().unwrap().sessions, 1);
+    // A closed session leaves an empty one open: two sessions, the last empty, its track the third.
+    let d = drive.disc_info().unwrap();
+    assert_eq!(
+        (d.status, d.last_session, d.sessions),
+        (DiscStatus::Incomplete, SessionStatus::Empty, 2)
+    );
+    assert_eq!(
+        (d.last_session_first_track, d.last_session_last_track),
+        (3, 3)
+    );
     drive.write(48, &data(16, 4)).unwrap();
     drive.sync().unwrap();
-    assert_eq!(drive.disc_info().unwrap().sessions, 2);
+    let d = drive.disc_info().unwrap();
+    assert_eq!((d.last_session, d.sessions), (SessionStatus::Incomplete, 2));
+    assert_eq!(
+        (d.last_session_first_track, d.last_session_last_track),
+        (3, 3)
+    );
     drive.close(Close::Finalize).unwrap();
+    let d = drive.disc_info().unwrap();
+    assert_eq!(
+        (d.status, d.last_session, d.sessions),
+        (DiscStatus::Complete, SessionStatus::Complete, 2)
+    );
+    assert_eq!(
+        (d.last_session_first_track, d.last_session_last_track),
+        (3, 3)
+    );
     let st = drive.state().unwrap();
     assert_eq!(st.label(), "DVD+R, finalized");
     assert!(!st.can_write());

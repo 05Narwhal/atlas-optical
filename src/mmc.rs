@@ -531,8 +531,8 @@ pub enum DiscStatus {
 pub struct DiscInfo {
     /// Blank, appendable, finalized.
     pub status: DiscStatus,
-    /// The last session's status (same codes).
-    pub last_session: DiscStatus,
+    /// The last session's status.
+    pub last_session: SessionStatus,
     /// Rewritable media.
     pub erasable: bool,
     /// The number of the first track.
@@ -547,6 +547,28 @@ pub struct DiscInfo {
     pub last_lead_in: u32,
     /// Start of the last possible lead-out (the same units; `0xffffffff` when undefined).
     pub last_possible_lead_out: u32,
+}
+
+/// The status of the last session in READ DISC INFORMATION (its own codes: 3 is complete).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    /// No track in it.
+    Empty,
+    /// Tracks written, the session not closed.
+    Incomplete,
+    /// Damaged or reserved.
+    Damaged,
+    /// Closed.
+    Complete,
+}
+
+fn session_status_of(v: u8) -> SessionStatus {
+    match v & 3 {
+        0 => SessionStatus::Empty,
+        1 => SessionStatus::Incomplete,
+        2 => SessionStatus::Damaged,
+        _ => SessionStatus::Complete,
+    }
 }
 
 fn status_of(v: u8) -> DiscStatus {
@@ -572,7 +594,7 @@ impl DiscInfo {
         let wide = |lo: u8, hi: u8| u16::from(lo) | (u16::from(hi) << 8);
         Ok(Self {
             status: status_of(b[2]),
-            last_session: status_of(b[2] >> 2),
+            last_session: session_status_of(b[2] >> 2),
             erasable: b[2] & 0x10 != 0,
             first_track: u16::from(b[3]),
             sessions: wide(b[4], b[9]),
@@ -889,7 +911,7 @@ mod tests {
         let i = DiscInfo::parse(&d).unwrap();
         assert_eq!(
             (i.status, i.last_session, i.erasable, i.sessions),
-            (DiscStatus::Incomplete, DiscStatus::Empty, true, 2)
+            (DiscStatus::Incomplete, SessionStatus::Empty, true, 2)
         );
         assert!(DiscInfo::parse(&d[..20]).is_err());
         d[0..2].copy_from_slice(&3u16.to_be_bytes());

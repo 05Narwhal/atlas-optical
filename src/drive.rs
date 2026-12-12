@@ -22,7 +22,7 @@ const SHORT: Duration = Duration::from_secs(30);
 /// SYNCHRONIZE CACHE and CLOSE TRACK SESSION can take minutes on a disc.
 const LONG: Duration = Duration::from_secs(600);
 /// The largest answer asked for (GET CONFIGURATION with every feature is a few kilobytes).
-const MAX_ANSWER: usize = 64 * 1024;
+const MAX_ANSWER: usize = 65535;
 
 /// One optical drive, over any [`Transport`].
 #[derive(Clone)]
