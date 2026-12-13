@@ -333,6 +333,13 @@ impl Drive {
         .map(|_| ())
     }
 
+    /// RESERVE TRACK: fixes the size of the next track (DVD-R, incremental recording). A track not
+    /// written to its end is padded when it closes, and the padding is lost space.
+    pub fn reserve_track(&self, blocks: u32) -> Result<()> {
+        self.run(&mmc::reserve_track(blocks), Data::None, SHORT)
+            .map(|_| ())
+    }
+
     /// Locks the tray (`true`) or lets it open (PREVENT ALLOW MEDIUM REMOVAL).
     pub fn prevent_removal(&self, prevent: bool) -> Result<()> {
         self.run(&mmc::prevent_allow(prevent), Data::None, SHORT)

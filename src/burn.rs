@@ -23,6 +23,9 @@ pub struct BurnOptions {
     pub finish_disc: bool,
     /// Do not ask for the highest speed (a test of the slow path).
     pub keep_speed: bool,
+    /// How many blocks the stream will hold, when the caller knows (a plan's `end_sector` less its
+    /// first). DVD-R needs it: a track's size is fixed before the first write.
+    pub expected_blocks: Option<u64>,
 }
 
 /// What a burn did.
@@ -114,6 +117,16 @@ where
         let _ = drive.set_max_speed();
     }
     drive.set_write_params(&write_params_for(media, &state))?;
+    if media == Media::DvdR {
+        // The track's size is fixed before the first write; the drive pads what is not written.
+        let blocks = options.expected_blocks.ok_or(Error::InvalidArgument(
+            "DVD-R needs the length of the burn before it starts",
+        ))?;
+        let reserved = blocks.div_ceil(unit) * unit;
+        drive.reserve_track(
+            u32::try_from(reserved).map_err(|_| Error::InvalidArgument("the burn is too long"))?,
+        )?;
+    }
 
     let max_blocks = u32::try_from(drive.max_transfer() / SECTOR)
         .unwrap_or(u32::MAX)

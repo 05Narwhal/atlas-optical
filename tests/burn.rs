@@ -16,11 +16,15 @@ use atlas_optical::{BurnOptions, Drive, Error, Media, WriteModel, burn};
 
 const BLOCKS: u64 = 2048;
 
-const MEDIA: [Media; 5] = [
+const MEDIA: [Media; 9] = [
+    Media::CdR,
+    Media::CdRw,
+    Media::DvdR,
     Media::DvdPlusR,
     Media::DvdPlusRw,
     Media::DvdRw,
     Media::DvdRam,
+    Media::BdR,
     Media::BdRe,
 ];
 
@@ -52,6 +56,7 @@ fn run(drive: &Drive, list: &[(u64, Vec<u8>, bool)], finish: bool) -> atlas_opti
         BurnOptions {
             finish_disc: finish,
             keep_speed: false,
+            expected_blocks: Some(list.iter().map(|(_, d, _)| (d.len() / SECTOR) as u64).sum()),
         },
         |_max, sink| {
             for (at, d, commit) in list {
@@ -84,10 +89,16 @@ fn a_burn_writes_in_order_closes_and_leaves_the_tray_free() {
             let t = drive.state().unwrap();
             let label = t.label();
             assert!(
-                label.starts_with("DVD+R,") && label.ends_with("appendable"),
+                label.starts_with(media.name()) && label.ends_with("appendable"),
                 "{label}"
             );
-            assert_eq!(t.track.unwrap().next_writable, Some(4 * unit as u32));
+            // CD-R: the track is followed by its pre-gap, and the drive says so.
+            let gap = if media == Media::CdR { 150 } else { 0 };
+            assert_eq!(
+                t.track.unwrap().next_writable,
+                Some((4 * unit + gap) as u32),
+                "{media:?}"
+            );
         }
     }
 }
@@ -221,6 +232,11 @@ fn a_cut_before_every_command_never_shows_a_commit_without_its_data() {
                     }
                 }
                 if media.model() == WriteModel::Sequential {
+                    if media == Media::DvdR {
+                        // The reservation outlives the cut; closing the track pads and frees it.
+                        let _ = drive.close(atlas_optical::mmc::Close::Track(1));
+                        drive.reserve_track(unit as u32).unwrap();
+                    }
                     let nwa =
                         u64::from(drive.state().unwrap().track.unwrap().next_writable.unwrap());
                     assert_eq!(nwa % unit, 0, "{media:?} cut {cut} {survive:?}");
@@ -231,4 +247,76 @@ fn a_cut_before_every_command_never_shows_a_commit_without_its_data() {
             }
         }
     }
+}
+
+/// The burner takes every address from the drive and works out no gap of its own: a CD-R track
+/// leaves a 150-block pre-gap, a stream that ignores it is refused with the drive's number, and
+/// one that starts where the drive says goes through.
+#[test]
+fn a_second_burn_starts_where_the_drive_says_not_where_the_last_one_ended() {
+    let (emu, drive) = disc(Media::CdR);
+    run(&drive, &chunks(1), false).unwrap();
+    let next = u64::from(drive.state().unwrap().track.unwrap().next_writable.unwrap());
+    assert_eq!(next, 4 + 150);
+    let stale = vec![(4, data(2, 1), true)];
+    match run(&drive, &stale, false) {
+        Err(Error::Misaligned { wanted, next }) => assert_eq!((wanted, next), (4, 154)),
+        other => panic!("{other:?}"),
+    }
+    assert!(!emu.tray_locked());
+    let right = vec![(next, data(2, 5), true)];
+    run(&drive, &right, false).unwrap();
+    let mut back = vec![0u8; 2 * SECTOR];
+    drive.read(next, &mut back).unwrap();
+    assert_eq!(back, data(2, 5));
+}
+
+/// A drive that adds blocks when it flushes (link blocks) moves the commit's address; the burn
+/// finds out from the drive and stops before the commit is written, on every sequential media.
+#[test]
+fn a_flush_that_adds_blocks_is_found_by_asking_the_drive() {
+    for media in MEDIA.iter().filter(|m| m.model() == WriteModel::Sequential) {
+        let unit = unit_of(*media);
+        let (emu, drive) = disc(*media);
+        emu.set_flush_gap(7);
+        let err = run(&drive, &chunks(unit), false).unwrap_err();
+        match err {
+            Error::Misaligned { wanted, next } => {
+                assert_eq!((wanted, next), (3 * unit, 3 * unit + 7), "{media:?}")
+            }
+            other => panic!("{media:?}: {other}"),
+        }
+        assert!(!emu.tray_locked(), "{media:?}");
+    }
+}
+
+#[test]
+fn a_dvd_r_burn_needs_its_length_and_reserves_exactly_that() {
+    let (_emu, drive) = disc(Media::DvdR);
+    let list = chunks(16);
+    let err = burn(&drive, BurnOptions::default(), |_m, sink| {
+        for (at, d, c) in &list {
+            sink(*at, d, *c)?;
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    // 70 blocks are rounded up to five ECC blocks; the disc then ends there.
+    let (_emu, drive) = disc(Media::DvdR);
+    let list = vec![(0, data(70, 1), true)];
+    let r = burn(
+        &drive,
+        BurnOptions {
+            expected_blocks: Some(70),
+            ..BurnOptions::default()
+        },
+        |_m, sink| sink(0, &list[0].1, true),
+    )
+    .unwrap();
+    assert_eq!(r.end_block, 70);
+    assert_eq!(
+        drive.state().unwrap().track.unwrap().next_writable,
+        Some(80)
+    );
 }

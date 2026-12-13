@@ -12,12 +12,19 @@
 //! power before command N: none, all or a prefix of the unsynced sectors reach the disc, and every
 //! later command fails until [`EmulatedDrive::power_on`].
 //!
-//! **What it does not know** (slice 1): CD-R, CD-RW, DVD-R and BD-R (link blocks, track-at-once
-//! gaps, reserved tracks) are refused by [`EmulatedDrive::new`] until their rules are modelled. The
-//! sense codes and the "padded end is the last recorded address" rule come from the MMC-6 draft as
-//! read for this crate and are **not** measured on a real drive (`set_pad_on_sync(false)` switches
-//! the padding off).
-
+//! **Per media.** CD-R is written track at once: a closed track is followed by a 150-block pre-gap
+//! and a closed session by lead-out, lead-in and pre-gap (11 400 blocks after the first, 6 900 after
+//! the others); those blocks hold no data and read as a medium error. DVD-R (incremental) wants a
+//! reserved track before the first write, refuses a write past it, and pads a track closed short.
+//! BD-R (sequential recording) is DVD+R with 32-block clusters. CD-RW is as the OS sees a formatted
+//! one: random writable in whole 32-block packets (FORMAT UNIT is not modelled).
+//!
+//! **What it does not know.** Link blocks inside a track (a flush adds none on any media here;
+//! [`EmulatedDrive::set_flush_gap`] makes it add some, to prove the burner asks the drive), border
+//! zones of DVDÂ±R and BD-R sessions, defect management and sparing, speeds. The sense codes, the
+//! gap sizes and the "padded end is the last recorded address" rule come from the MMC-6 draft and the
+//! CD timings as read for this crate and are **not** measured on a real drive
+//! (`set_pad_on_sync(false)` switches the padding off).
 use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
@@ -66,6 +73,16 @@ struct State {
     session_first_track: u16,
     sessions_closed: u16,
     finalized: bool,
+    /// DVD-R: end (exclusive) of the reserved track that writes must stay inside.
+    reserved_end: Option<u64>,
+    /// Blocks that are not data (CD-R: the gap after a track, the lead-out and lead-in between
+    /// sessions) as (start, end exclusive): they read as a medium error.
+    gaps: Vec<(u64, u64)>,
+    /// CD-R: the track gap already added after the last closed track (a session close adds the rest).
+    track_gap: u64,
+    /// Added to the next writable address by each flush that has data. Zero on every media as
+    /// modelled; a test sets it to prove the burner reads the address from the drive.
+    flush_gap: u64,
     pad_on_sync: bool,
     commands: u64,
     cut: Option<Cut>,
@@ -83,6 +100,15 @@ pub struct EmulatedDrive {
 
 const NO_SENSE: Sense = Sense::new(0, 0, 0);
 
+/// CD-R, track at once: the pre-gap between two tracks of a session (2 s, 150 blocks).
+const CD_TRACK_GAP: u64 = 150;
+/// CD-R: from the end of the first session's data to the first block of the next one: lead-out
+/// (90 s), lead-in (60 s) and pre-gap (2 s). From the CD standards' timings as the MMC-6 draft
+/// gives them; not measured on a drive.
+const CD_FIRST_SESSION_GAP: u64 = 6750 + 4500 + 150;
+/// The same for every later session, whose lead-out is 30 s.
+const CD_NEXT_SESSION_GAP: u64 = 2250 + 4500 + 150;
+
 fn check(s: Sense) -> io::Result<Completion> {
     Ok(Completion {
         status: 2,
@@ -94,14 +120,6 @@ fn check(s: Sense) -> io::Result<Completion> {
 impl EmulatedDrive {
     /// A drive holding a blank disc of `media` with `blocks` blocks.
     pub fn new(media: Media, blocks: u64) -> Result<Self> {
-        if !matches!(
-            media,
-            Media::DvdPlusR | Media::DvdPlusRw | Media::DvdRw | Media::DvdRam | Media::BdRe
-        ) {
-            return Err(Error::Unsupported(
-                "this media's rules are not modelled by the emulated drive yet",
-            ));
-        }
         if blocks == 0 || blocks > u64::from(u32::MAX) {
             return Err(Error::InvalidArgument("disc size"));
         }
@@ -119,6 +137,10 @@ impl EmulatedDrive {
             session_first_track: 1,
             sessions_closed: 0,
             finalized: false,
+            reserved_end: None,
+            gaps: Vec::new(),
+            track_gap: 0,
+            flush_gap: 0,
             pad_on_sync: true,
             commands: 0,
             cut: None,
@@ -144,6 +166,12 @@ impl EmulatedDrive {
     /// On sequential media, whether flushing pads the last write unit to the unit boundary.
     pub fn set_pad_on_sync(&self, pad: bool) {
         self.state().pad_on_sync = pad;
+    }
+
+    /// A flush with data moves the next writable address on by this many blocks, as a drive that
+    /// adds link blocks would. No media as modelled does this; the burner must still ask the drive.
+    pub fn set_flush_gap(&self, blocks: u64) {
+        self.state().flush_gap = blocks;
     }
 
     /// Power is lost before command number `after_commands` (counted from now: 0 is the next one).
@@ -260,6 +288,12 @@ impl State {
                 }
                 None => self.synced,
             };
+            let end = if top.is_some() && self.flush_gap > 0 {
+                self.gaps.push((end, end + self.flush_gap));
+                end + self.flush_gap
+            } else {
+                end
+            };
             self.nwa = end;
             self.synced = end;
         }
@@ -320,6 +354,17 @@ impl State {
             self.session_first_track,
             last,
         )
+    }
+
+    /// Blocks that follow the data and hold none: the next writable address moves past them.
+    fn gap(&mut self, blocks: u64) {
+        if blocks == 0 {
+            return;
+        }
+        self.gaps.push((self.nwa, self.nwa + blocks));
+        self.nwa += blocks;
+        self.synced = self.nwa;
+        self.open_start = self.nwa;
     }
 
     fn open_track_number(&self) -> u16 {
@@ -435,7 +480,25 @@ impl EmulatedDrive {
             };
         };
         match opcode {
-            op::TEST_UNIT_READY | op::SET_CD_SPEED | op::SET_STREAMING | op::RESERVE_TRACK => {
+            op::TEST_UNIT_READY | op::SET_CD_SPEED | op::SET_STREAMING => Ok(Completion::good(0)),
+            op::RESERVE_TRACK => {
+                if media != Media::DvdR {
+                    return Ok(Completion::good(0));
+                }
+                // DVD-R (incremental): the track's size is fixed before the first write; what is
+                // not written when the track closes is padded and lost.
+                let size = be32(cdb, 5);
+                if !s.writer || s.finalized || s.reserved_end.is_some() {
+                    return check(Sense::new(key::ILLEGAL_REQUEST, 0x2c, 0));
+                }
+                let unit = s.unit();
+                if size == 0 || !size.is_multiple_of(unit) {
+                    return check(Sense::new(key::ILLEGAL_REQUEST, 0x24, 0));
+                }
+                if s.nwa + size > s.blocks {
+                    return check(Sense::new(key::ILLEGAL_REQUEST, 0x21, 0));
+                }
+                s.reserved_end = Some(s.nwa + size);
                 Ok(Completion::good(0))
             }
             op::GET_EVENT_STATUS => {
@@ -521,6 +584,9 @@ impl EmulatedDrive {
                 if lba + n > readable {
                     return check(Sense::new(key::ILLEGAL_REQUEST, 0x21, 0));
                 }
+                if s.gaps.iter().any(|&(a, b)| lba < b && lba + n > a) {
+                    return check(Sense::new(key::MEDIUM_ERROR, 0x11, 0));
+                }
                 let unit = u64::from(media.blocking());
                 if (lba / unit..=(lba + n - 1) / unit).any(|u| s.damaged.contains(&u)) {
                     return check(Sense::new(key::MEDIUM_ERROR, 0x11, 0));
@@ -591,6 +657,32 @@ impl EmulatedDrive {
                 Some(Media::DvdRam) => {
                     feature(0x0020, true, &[0, 0, 0, 0, 0, 0, 8, 0, 0, 16, 0, 0])
                 }
+                // CD-R: track at once (the write type a burn picks); incremental streaming too.
+                Some(Media::CdR) => {
+                    feature(0x002d, true, &[0x28, 0, 0, 0]);
+                    feature(0x0021, true, &[0, 0, 0, 0]);
+                }
+                // CD-RW as the OS sees a formatted one: random writable in fixed 32-block packets.
+                Some(Media::CdRw) => {
+                    let last = (s.blocks - 1) as u32;
+                    let mut d = [0u8; 12];
+                    put(&mut d, 0, &last.to_be_bytes());
+                    put(&mut d, 4, &(SECTOR as u32).to_be_bytes());
+                    put(&mut d, 8, &32u16.to_be_bytes());
+                    feature(0x0020, true, &d);
+                    feature(0x0027, true, &[1, 0, 0, 0]);
+                }
+                // DVD-R, sequential recording (incremental, reserved tracks).
+                Some(Media::DvdR) => {
+                    feature(0x002f, true, &[0x40, 0, 0, 0]);
+                    feature(0x0021, true, &[0, 0, 0, 0]);
+                }
+                // BD-R, sequential recording mode: a BD write feature with the SRM bit.
+                Some(Media::BdR) => feature(
+                    0x0041,
+                    true,
+                    &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                ),
                 _ => {}
             }
         }
@@ -658,7 +750,12 @@ impl EmulatedDrive {
         a[7] = 1 | if s.last_recorded().is_some() { 2 } else { 0 };
         put(&mut a, 8, &(s.open_start as u32).to_be_bytes());
         put(&mut a, 12, &(s.nwa as u32).to_be_bytes());
-        put(&mut a, 16, &((s.blocks - s.nwa) as u32).to_be_bytes());
+        let room_end = s.reserved_end.unwrap_or(s.blocks);
+        put(
+            &mut a,
+            16,
+            &(room_end.saturating_sub(s.nwa) as u32).to_be_bytes(),
+        );
         put(&mut a, 20, &(s.unit() as u32).to_be_bytes());
         put(
             &mut a,
@@ -689,6 +786,17 @@ impl EmulatedDrive {
             if lba != s.nwa {
                 return check(Sense::new(key::ILLEGAL_REQUEST, 0x21, 2));
             }
+            if media == Media::DvdR {
+                match s.reserved_end {
+                    // Incremental recording needs a reserved track first.
+                    None => return check(Sense::new(key::ILLEGAL_REQUEST, 0x2c, 0)),
+                    // END OF USER AREA ENCOUNTERED ON THIS TRACK
+                    Some(end) if lba + n > end => {
+                        return check(Sense::new(key::ILLEGAL_REQUEST, 0x63, 0));
+                    }
+                    Some(_) => {}
+                }
+            }
             s.nwa += n;
         } else {
             let unit = u64::from(media.blocking());
@@ -708,17 +816,42 @@ impl EmulatedDrive {
             return Ok(Completion::good(0));
         }
         let func = cdb[2] & 7;
-        let has_data = s.last_recorded().is_some();
+        let has_data = s.last_recorded().is_some() || s.reserved_end.is_some();
         match func {
             1 | 2 | 5 | 3 => {
                 if has_data {
+                    // A reserved track not written to its end is padded with zeros to it.
+                    if let Some(end) = s.reserved_end.take() {
+                        for lba in s.nwa..end {
+                            s.durable.entry(lba).or_insert_with(|| vec![0u8; SECTOR]);
+                        }
+                        s.nwa = s.nwa.max(end);
+                        s.synced = s.nwa;
+                    }
                     s.tracks.push((s.open_start, s.nwa));
+                    s.track_gap = 0;
                     s.open_start = s.nwa;
+                    // CD-R: the next track starts after its pre-gap.
+                    if media == Media::CdR && func == 1 {
+                        s.gap(CD_TRACK_GAP);
+                        s.track_gap = CD_TRACK_GAP;
+                    }
                 }
                 match func {
                     2 => {
                         s.sessions_closed += 1;
                         s.session_first_track = s.open_track_number();
+                        if media == Media::CdR && s.nwa > 0 {
+                            // The lead-out of this session and the lead-in and pre-gap of the next.
+                            let total = if s.sessions_closed == 1 {
+                                CD_FIRST_SESSION_GAP
+                            } else {
+                                CD_NEXT_SESSION_GAP
+                            };
+                            let extra = total.saturating_sub(s.track_gap);
+                            s.gap(extra);
+                            s.track_gap = 0;
+                        }
                     }
                     5 => {
                         if s.tracks.len() as u16 >= s.session_first_track {

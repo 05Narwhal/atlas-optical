@@ -231,8 +231,124 @@ fn the_disc_is_a_block_source_for_any_byte_range() {
     );
 }
 
+const ALL: [Media; 9] = [
+    Media::CdR,
+    Media::CdRw,
+    Media::DvdR,
+    Media::DvdRw,
+    Media::DvdRam,
+    Media::DvdPlusR,
+    Media::DvdPlusRw,
+    Media::BdR,
+    Media::BdRe,
+];
+
+fn new_drive(media: Media, blocks: u64) -> (Arc<EmulatedDrive>, Drive) {
+    let emu = Arc::new(EmulatedDrive::new(media, blocks).unwrap());
+    let drive = Drive::new(emu.clone());
+    drive.wait_ready(std::time::Duration::from_secs(1)).unwrap();
+    (emu, drive)
+}
+
 #[test]
-fn media_whose_rules_are_not_modelled_are_refused_not_guessed() {
-    assert!(EmulatedDrive::new(Media::CdR, 1000).is_err());
-    assert!(EmulatedDrive::new(Media::BdR, 1000).is_err());
+fn every_media_is_a_writer_and_a_read_only_drive_of_it_refuses() {
+    for media in ALL {
+        let unit = media.blocking() as usize;
+        let (_emu, drive) = new_drive(media, BLOCKS);
+        let st = drive.state().unwrap();
+        assert!(st.writer && st.can_write(), "{media:?}");
+        assert_eq!(st.media, Some(media));
+        assert_eq!(
+            u64::from(st.blocking),
+            u64::from(media.blocking()),
+            "{media:?}"
+        );
+
+        let emu = Arc::new(EmulatedDrive::new(media, BLOCKS).unwrap().read_only());
+        let drive = Drive::new(emu);
+        drive.wait_ready(std::time::Duration::from_secs(1)).unwrap();
+        let st = drive.state().unwrap();
+        assert!(!st.writer && !st.can_write(), "{media:?}");
+        refused(drive.write(0, &data(unit, 1)), 0x64, 0x00);
+    }
+}
+
+#[test]
+fn a_dvd_r_track_is_reserved_first_and_a_short_one_is_padded_to_its_size() {
+    let (_emu, drive) = new_drive(Media::DvdR, BLOCKS);
+    // No reserved track: the drive wants one first.
+    refused(drive.write(0, &data(16, 1)), 0x2c, 0x00);
+    // A size off the ECC block, and one that does not fit.
+    refused(drive.reserve_track(10), 0x24, 0x00);
+    refused(drive.reserve_track(BLOCKS as u32 + 16), 0x21, 0x00);
+    drive.reserve_track(64).unwrap();
+    // The reservation is one at a time.
+    refused(drive.reserve_track(16), 0x2c, 0x00);
+    assert_eq!(drive.state().unwrap().track.unwrap().free_blocks, 64);
+    drive.write(0, &data(16, 1)).unwrap();
+    // Past the reserved end: END OF USER AREA ENCOUNTERED ON THIS TRACK (the first 32-block
+    // chunk fits and is kept; the second does not).
+    refused(drive.write(16, &data(64, 2)), 0x63, 0x00);
+    drive.sync().unwrap();
+    drive.close(Close::Track(1)).unwrap();
+    // Only 16 of the 64 were written; the rest is padded and gone.
+    let t = drive.state().unwrap().track.unwrap();
+    assert_eq!(t.next_writable, Some(64));
+    let mut pad = vec![1u8; SECTOR];
+    drive.read(60, &mut pad).unwrap();
+    assert!(pad.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a_cd_r_track_is_followed_by_a_pre_gap_and_a_session_by_a_lead_out_and_lead_in() {
+    let (_emu, drive) = new_drive(Media::CdR, 40_000);
+    drive.write(0, &data(20, 1)).unwrap();
+    drive.sync().unwrap();
+    // A flush in the middle of a track adds nothing (track at once).
+    assert_eq!(
+        drive.state().unwrap().track.unwrap().next_writable,
+        Some(20)
+    );
+    drive.close(Close::Track(1)).unwrap();
+    // The next track starts after its 150-block pre-gap, which holds no data.
+    assert_eq!(
+        drive.state().unwrap().track.unwrap().next_writable,
+        Some(170)
+    );
+    let mut b = vec![0u8; SECTOR];
+    match drive.read(100, &mut b) {
+        Err(Error::Check { sense, .. }) => assert_eq!(sense.key, key::MEDIUM_ERROR),
+        other => panic!("{other:?}"),
+    }
+    // A write that assumes the track ended where it did is refused by the drive.
+    refused(drive.write(20, &data(1, 2)), 0x21, 0x02);
+    drive.write(170, &data(10, 3)).unwrap();
+    drive.sync().unwrap();
+    // The first session closes: lead-out 90 s, lead-in 60 s and the pre-gap, 11 400 blocks from the data's end (180).
+    drive.close(Close::Session).unwrap();
+    assert_eq!(
+        drive.state().unwrap().track.unwrap().next_writable,
+        Some(180 + 11_400)
+    );
+    // The second: 30 s of lead-out, so 6 900.
+    drive.write(180 + 11_400, &data(4, 4)).unwrap();
+    drive.sync().unwrap();
+    drive.close(Close::Session).unwrap();
+    assert_eq!(
+        drive.state().unwrap().track.unwrap().next_writable,
+        Some(180 + 11_400 + 4 + 6_900)
+    );
+}
+
+#[test]
+fn a_cd_rw_takes_whole_packets_of_32_anywhere_and_again() {
+    let (_emu, drive) = new_drive(Media::CdRw, BLOCKS);
+    refused(drive.write(1, &data(32, 1)), 0x24, 0x00);
+    refused(drive.write(0, &data(31, 1)), 0x24, 0x00);
+    drive.write(64, &data(32, 1)).unwrap();
+    drive.write(64, &data(32, 2)).unwrap();
+    drive.sync().unwrap();
+    let mut back = vec![0u8; 32 * SECTOR];
+    drive.read(64, &mut back).unwrap();
+    assert_eq!(back, data(32, 2));
 }
