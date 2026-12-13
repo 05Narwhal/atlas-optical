@@ -317,7 +317,14 @@ fn a_cd_r_track_is_followed_by_a_pre_gap_and_a_session_by_a_lead_out_and_lead_in
     );
     let mut b = vec![0u8; SECTOR];
     match drive.read(100, &mut b) {
-        Err(Error::Check { sense, .. }) => assert_eq!(sense.key, key::MEDIUM_ERROR),
+        // MMC-3: a read that meets a CD pre-gap is ILLEGAL REQUEST / END OF USER AREA ENCOUNTERED ON
+        // THIS TRACK (5/63/00).
+        Err(Error::Check { sense, .. }) => {
+            assert_eq!(
+                (sense.key, sense.asc, sense.ascq),
+                (key::ILLEGAL_REQUEST, 0x63, 0)
+            )
+        }
         other => panic!("{other:?}"),
     }
     // A write that assumes the track ended where it did is refused by the drive.

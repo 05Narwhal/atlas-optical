@@ -78,6 +78,10 @@ struct State {
     /// Blocks that are not data (CD-R: the gap after a track, the lead-out and lead-in between
     /// sessions) as (start, end exclusive): they read as a medium error.
     gaps: Vec<(u64, u64)>,
+    /// CD-R: the pre-gap and the lead-out and lead-in between tracks and sessions. MMC-3 (the READ
+    /// commands for CD): a read that meets one is ILLEGAL REQUEST / END OF USER AREA ENCOUNTERED ON THIS
+    /// TRACK (5/63/00), not a medium error.
+    cd_gaps: Vec<(u64, u64)>,
     /// CD-R: the track gap already added after the last closed track (a session close adds the rest).
     track_gap: u64,
     /// Added to the next writable address by each flush that has data. Zero on every media as
@@ -143,6 +147,7 @@ impl EmulatedDrive {
             finalized: false,
             reserved_end: None,
             gaps: Vec::new(),
+            cd_gaps: Vec::new(),
             track_gap: 0,
             flush_gap: 0,
             under_run: false,
@@ -368,7 +373,7 @@ impl State {
         if blocks == 0 {
             return;
         }
-        self.gaps.push((self.nwa, self.nwa + blocks));
+        self.cd_gaps.push((self.nwa, self.nwa + blocks));
         self.nwa += blocks;
         self.synced = self.nwa;
         self.open_start = self.nwa;
@@ -590,6 +595,9 @@ impl EmulatedDrive {
                 let readable = if s.sequential() { s.nwa } else { s.blocks };
                 if lba + n > readable {
                     return check(Sense::new(key::ILLEGAL_REQUEST, 0x21, 0));
+                }
+                if s.cd_gaps.iter().any(|&(a, b)| lba < b && lba + n > a) {
+                    return check(Sense::new(key::ILLEGAL_REQUEST, 0x63, 0));
                 }
                 if s.gaps.iter().any(|&(a, b)| lba < b && lba + n > a) {
                     return check(Sense::new(key::MEDIUM_ERROR, 0x11, 0));
