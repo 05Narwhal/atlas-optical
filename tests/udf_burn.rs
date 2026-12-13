@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The release-bar burn: a new UDF volume with files for a blank write-once disc, then an appended
+//! session, each planned by `atlas-udf` and burned through [`atlas_optical::burn`] to the emulated
+//! drive of that media, read back through the drive, and checked by our UDF check. Set
+//! `ATLAS_OPTICAL_DUMP` to a folder to also write each disc's recorded blocks there as an image
+//! (for `udfinfo` and a kernel mount in WSL).
+
+#![cfg(feature = "testkit")]
+
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::time::Duration;
+
+use atlas_fs_core::error::Error as FsError;
+use atlas_fs_core::fs::{FileSystem, NewTimes};
+use atlas_fs_core::io::block::BlockSource;
+use atlas_fs_core::testkit::ops::{self, Data, Op, Step};
+use atlas_optical::emu::EmulatedDrive;
+use atlas_optical::mmc::SECTOR;
+use atlas_optical::{BurnOptions, Drive, Media, burn};
+use atlas_udf::{
+    AppendPlan, BlankMedia, NewVolume, check_append, mount_append, mount_recorded, new_volume,
+};
+
+const BLOCKS: u64 = 32768;
+
+struct DataSource(Data);
+
+impl BlockSource for DataSource {
+    fn len(&self) -> u64 {
+        self.0.len
+    }
+    fn sector_size(&self) -> u32 {
+        1
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.0.fill(offset, buf);
+        Ok(())
+    }
+}
+
+fn tree() -> Op {
+    Op {
+        name: "new",
+        setup: vec![],
+        steps: vec![
+            Step::Folder("atlas".into()),
+            Step::Create("atlas/one.txt".into(), Data { len: 3000, seed: 1 }),
+            Step::Create(
+                "atlas/mid.bin".into(),
+                Data {
+                    len: 300_000,
+                    seed: 2,
+                },
+            ),
+            Step::Create("tiny".into(), Data { len: 100, seed: 3 }),
+            Step::Create("empty".into(), Data { len: 0, seed: 4 }),
+        ],
+        heavy: false,
+    }
+}
+
+fn burn_plan(drive: &Drive, plan: &AppendPlan) -> atlas_optical::Result<()> {
+    let slot: RefCell<Option<atlas_optical::Error>> = RefCell::new(None);
+    burn(
+        drive,
+        BurnOptions {
+            expected_blocks: Some(plan.sectors()),
+            ..BurnOptions::default()
+        },
+        |max, sink| {
+            plan.stream(max, &mut |c| {
+                sink(c.sector, c.data, c.commit).map_err(|e| {
+                    *slot.borrow_mut() = Some(e);
+                    FsError::unsupported("the burn stopped")
+                })
+            })
+            .map_err(|e| {
+                slot.borrow_mut()
+                    .take()
+                    .unwrap_or(atlas_optical::Error::Transport(std::io::Error::other(
+                        e.to_string(),
+                    )))
+            })
+        },
+    )
+    .map(|_| ())
+}
+
+fn dump(name: &str, emu: &EmulatedDrive, drive: &Drive) {
+    let Ok(dir) = std::env::var("ATLAS_OPTICAL_DUMP") else {
+        return;
+    };
+    let last = u64::from(drive.capacity().unwrap().last_lba);
+    let bytes = emu.durable(0, (last + 1) as usize);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(format!("{dir}/{name}.img"), bytes).unwrap();
+    std::fs::write(format!("{dir}/{name}.lastblock"), last.to_string()).unwrap();
+}
+
+#[test]
+fn a_new_volume_and_an_appended_session_burn_and_read_back_on_every_blank_media() {
+    for (media, blank_media) in [
+        (Media::CdR, BlankMedia::CdR),
+        (Media::DvdR, BlankMedia::DvdR),
+        (Media::DvdPlusR, BlankMedia::DvdR),
+        (Media::BdR, BlankMedia::BdR),
+    ] {
+        let unit = u64::from(media.blocking());
+        let emu = Arc::new(EmulatedDrive::new(media, BLOCKS).unwrap());
+        let drive = Drive::new(emu.clone());
+        drive.wait_ready(Duration::from_secs(1)).unwrap();
+        let state = drive.state().unwrap();
+        assert!(state.label().starts_with("Blank"), "{}", state.label());
+
+        // First burn: the new volume and its files in one plan.
+        let blank = new_volume(&NewVolume::new(blank_media, "BURN", BLOCKS)).unwrap();
+        let mut a = blank.open().unwrap();
+        let root = a.volume().root();
+        let times = NewTimes::default();
+        let sub = a.create_dir(root, "atlas", &times).unwrap();
+        for (parent, name, len, seed) in [
+            (sub, "one.txt", 3000u64, 1u64),
+            (sub, "mid.bin", 300_000, 2),
+            (root, "tiny", 100, 3),
+            (root, "empty", 0, 4),
+        ] {
+            let data = Data { len, seed };
+            a.create_file(parent, name, Arc::new(DataSource(data)), len, &times)
+                .unwrap();
+        }
+        let first = blank.plan.clone().then(a.plan().unwrap()).unwrap();
+        assert_eq!(first.end_sector % unit, 0, "{media:?}");
+        burn_plan(&drive, &first).unwrap_or_else(|e| panic!("{media:?}: {e}"));
+        assert!(!emu.tray_locked());
+
+        let last = u64::from(drive.capacity().unwrap().last_lba);
+        assert_eq!(last, first.end_sector - 1, "{media:?}: the VAT is last");
+        let source: Arc<dyn BlockSource> = Arc::new(drive.source().unwrap());
+        let udf = mount_recorded(source.clone(), last).unwrap();
+        let diffs = ops::verify(&udf, &tree().after(), false, &[]);
+        assert!(diffs.is_empty(), "{media:?}: {diffs:?}");
+        let report = check_append(source, last).unwrap();
+        assert!(report.is_clean(), "{media:?}: {:?}", report.problems);
+        dump(&format!("{media:?}-first").to_lowercase(), &emu, &drive);
+
+        // Second burn: the disc is appendable, its next address is the drive's to say.
+        let state = drive.state().unwrap();
+        assert!(state.label().ends_with("appendable"), "{}", state.label());
+        let next = u64::from(state.track.unwrap().next_writable.unwrap());
+        if media == Media::CdR {
+            assert_eq!(next, last + 1 + 150, "the pre-gap");
+        }
+        let source: Arc<dyn BlockSource> = Arc::new(drive.source().unwrap());
+        let mut b = mount_append(source, last, next, BLOCKS)
+            .unwrap()
+            .with_write_unit(media.blocking());
+        let root = b.volume().root();
+        b.create_dir(root, "more", &times).unwrap();
+        let data = Data { len: 5000, seed: 9 };
+        b.create_file(root, "later.bin", Arc::new(DataSource(data)), 5000, &times)
+            .unwrap();
+        let second = b.plan().unwrap();
+        assert_eq!(second.first_sector, next, "{media:?}");
+        burn_plan(&drive, &second).unwrap_or_else(|e| panic!("{media:?}: second: {e}"));
+
+        let last2 = u64::from(drive.capacity().unwrap().last_lba);
+        assert_eq!(last2, second.end_sector - 1, "{media:?}");
+        let source: Arc<dyn BlockSource> = Arc::new(drive.source().unwrap());
+        let udf = mount_recorded(source.clone(), last2).unwrap();
+        let root = udf.root();
+        assert!(
+            udf.lookup(root, "later.bin").unwrap().is_some(),
+            "{media:?}"
+        );
+        assert!(udf.lookup(root, "more").unwrap().is_some(), "{media:?}");
+        let diffs = ops::verify(&udf, &tree().after(), false, &[]);
+        assert!(diffs.is_empty(), "{media:?}: after the append: {diffs:?}");
+        let report = check_append(source, last2).unwrap();
+        assert!(report.is_clean(), "{media:?}: {:?}", report.problems);
+        dump(&format!("{media:?}-second").to_lowercase(), &emu, &drive);
+        let _ = SECTOR;
+    }
+}
