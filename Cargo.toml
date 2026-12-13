@@ -38,5 +38,6 @@ undocumented_unsafe_blocks = "deny"
 [dev-dependencies]
 # The end-to-end burn test: a new UDF volume and an appended session planned by `atlas-udf`, burned
 # to the emulated drive and read back. Dev only: the crate itself does not depend on UDF.
+sha2 = "0.11"
 atlas-udf = { version = "26.0.3-a", path = "../atlas-udf" }
 atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }

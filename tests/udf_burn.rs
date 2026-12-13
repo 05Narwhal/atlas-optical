@@ -89,7 +89,7 @@ fn burn_plan(drive: &Drive, plan: &AppendPlan) -> atlas_optical::Result<()> {
     .map(|_| ())
 }
 
-fn dump(name: &str, emu: &EmulatedDrive, drive: &Drive) {
+fn dump(name: &str, emu: &EmulatedDrive, drive: &Drive, files: &[(&str, Data)]) {
     let Ok(dir) = std::env::var("ATLAS_OPTICAL_DUMP") else {
         return;
     };
@@ -98,6 +98,27 @@ fn dump(name: &str, emu: &EmulatedDrive, drive: &Drive) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(format!("{dir}/{name}.img"), bytes).unwrap();
     std::fs::write(format!("{dir}/{name}.lastblock"), last.to_string()).unwrap();
+    // The outside checker reads every file back and compares its size and SHA-256.
+    use sha2::{Digest, Sha256};
+    let mut json = format!("{{\n  \"name\": \"{name}\",\n  \"format\": \"udf\",\n  \"files\": [\n");
+    let rows: Vec<String> = files
+        .iter()
+        .map(|(path, d)| {
+            let mut buf = vec![0u8; d.len as usize];
+            d.fill(0, &mut buf);
+            let sum: String = Sha256::digest(&buf)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!(
+                "    {{ \"path\": \"{path}\", \"size\": {}, \"sha256\": \"{sum}\" }}",
+                d.len
+            )
+        })
+        .collect();
+    json.push_str(&rows.join(",\n"));
+    json.push_str("\n  ]\n}\n");
+    std::fs::write(format!("{dir}/{name}.expect.json"), json).unwrap();
 }
 
 #[test]
@@ -144,7 +165,24 @@ fn a_new_volume_and_an_appended_session_burn_and_read_back_on_every_blank_media(
         assert!(diffs.is_empty(), "{media:?}: {diffs:?}");
         let report = check_append(source, last).unwrap();
         assert!(report.is_clean(), "{media:?}: {:?}", report.problems);
-        dump(&format!("{media:?}-first").to_lowercase(), &emu, &drive);
+        let mut listed = vec![
+            ("atlas/one.txt", Data { len: 3000, seed: 1 }),
+            (
+                "atlas/mid.bin",
+                Data {
+                    len: 300_000,
+                    seed: 2,
+                },
+            ),
+            ("tiny", Data { len: 100, seed: 3 }),
+            ("empty", Data { len: 0, seed: 4 }),
+        ];
+        dump(
+            &format!("{media:?}-first").to_lowercase(),
+            &emu,
+            &drive,
+            &listed,
+        );
 
         // Second burn: the disc is appendable, its next address is the drive's to say.
         let state = drive.state().unwrap();
@@ -180,7 +218,13 @@ fn a_new_volume_and_an_appended_session_burn_and_read_back_on_every_blank_media(
         assert!(diffs.is_empty(), "{media:?}: after the append: {diffs:?}");
         let report = check_append(source, last2).unwrap();
         assert!(report.is_clean(), "{media:?}: {:?}", report.problems);
-        dump(&format!("{media:?}-second").to_lowercase(), &emu, &drive);
+        listed.push(("later.bin", Data { len: 5000, seed: 9 }));
+        dump(
+            &format!("{media:?}-second").to_lowercase(),
+            &emu,
+            &drive,
+            &listed,
+        );
         let _ = SECTOR;
     }
 }
