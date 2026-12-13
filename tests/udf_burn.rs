@@ -8,6 +8,7 @@
 //! (for `udfinfo` and a kernel mount in WSL).
 
 #![cfg(feature = "testkit")]
+#![allow(clippy::print_stderr)] // the cut tests print what each disc showed
 
 use std::cell::RefCell;
 use std::sync::Arc;
