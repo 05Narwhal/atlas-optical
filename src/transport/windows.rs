@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -45,6 +46,9 @@ struct WithSense {
 pub struct WindowsTransport {
     handle: HANDLE,
     max_transfer: usize,
+    /// The bounce buffer of a transfer whose caller's buffer is not 4096-aligned, kept between
+    /// commands so that one is not allocated and zeroed for each (a drive takes one command at a time).
+    bounce: Mutex<Vec<u8>>,
 }
 
 // SAFETY: a Windows file handle may be used from any thread; DeviceIoControl on one handle from
@@ -85,6 +89,7 @@ impl WindowsTransport {
         Ok(Self {
             handle,
             max_transfer: 64 * 1024,
+            bounce: Mutex::new(Vec::new()),
         })
     }
 
@@ -120,15 +125,26 @@ impl Transport for WindowsTransport {
         let len32 = u32::try_from(len)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "transfer too large"))?;
         // The drive's buffer: the caller's when it is aligned, else a bounce copy.
-        let mut bounce: Vec<u8> = Vec::new();
         let mut at = 0usize;
         let direct = match &data {
             Data::In(b) => (b.as_ptr() as usize).is_multiple_of(ALIGN),
             Data::Out(b) => (b.as_ptr() as usize).is_multiple_of(ALIGN),
             Data::None => true,
         };
+        let mut kept = if direct {
+            None
+        } else {
+            Some(self.bounce.lock().unwrap_or_else(PoisonError::into_inner))
+        };
+        let mut none: Vec<u8> = Vec::new();
+        let bounce: &mut Vec<u8> = match kept.as_mut() {
+            Some(guard) => guard,
+            None => &mut none,
+        };
         if !direct {
-            bounce = vec![0u8; len + ALIGN];
+            if bounce.len() < len + ALIGN {
+                bounce.resize(len + ALIGN, 0);
+            }
             at = (ALIGN - bounce.as_ptr() as usize % ALIGN) % ALIGN;
             if let Data::Out(b) = &data {
                 bounce[at..at + len].copy_from_slice(b);
