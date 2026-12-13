@@ -17,7 +17,7 @@ use atlas_fs_core::error::Error as FsError;
 use atlas_fs_core::fs::{FileSystem, NewTimes};
 use atlas_fs_core::io::block::BlockSource;
 use atlas_fs_core::testkit::ops::{self, Data, Op, Step};
-use atlas_optical::emu::EmulatedDrive;
+use atlas_optical::emu::{EmulatedDrive, Survive};
 use atlas_optical::mmc::SECTOR;
 use atlas_optical::{BurnOptions, Drive, Media, burn};
 use atlas_udf::{
@@ -226,5 +226,206 @@ fn a_new_volume_and_an_appended_session_burn_and_read_back_on_every_blank_media(
             &listed,
         );
         let _ = SECTOR;
+    }
+}
+
+const MEDIA: [(Media, BlankMedia); 4] = [
+    (Media::CdR, BlankMedia::CdR),
+    (Media::DvdR, BlankMedia::DvdR),
+    (Media::DvdPlusR, BlankMedia::DvdR),
+    (Media::BdR, BlankMedia::BdR),
+];
+
+fn fresh(media: Media) -> (Arc<EmulatedDrive>, Drive) {
+    let emu = Arc::new(EmulatedDrive::new(media, BLOCKS).unwrap());
+    let drive = Drive::new(emu.clone());
+    drive.wait_ready(Duration::from_secs(1)).unwrap();
+    (emu, drive)
+}
+
+fn first_plan(blank_media: BlankMedia) -> AppendPlan {
+    let blank = new_volume(&NewVolume::new(blank_media, "CUT", BLOCKS)).unwrap();
+    let mut a = blank.open().unwrap();
+    let root = a.volume().root();
+    let times = NewTimes::default();
+    let sub = a.create_dir(root, "atlas", &times).unwrap();
+    for (parent, name, len, seed) in [
+        (sub, "one.txt", 3000u64, 1u64),
+        (sub, "mid.bin", 300_000, 2),
+        (root, "tiny", 100, 3),
+        (root, "empty", 0, 4),
+    ] {
+        let data = Data { len, seed };
+        a.create_file(parent, name, Arc::new(DataSource(data)), len, &times)
+            .unwrap();
+    }
+    blank.plan.clone().then(a.plan().unwrap()).unwrap()
+}
+
+fn second_plan(drive: &Drive, media: Media) -> AppendPlan {
+    let last = u64::from(drive.capacity().unwrap().last_lba);
+    let next = u64::from(drive.state().unwrap().track.unwrap().next_writable.unwrap());
+    let source: Arc<dyn BlockSource> = Arc::new(drive.source().unwrap());
+    let mut b = mount_append(source, last, next, BLOCKS)
+        .unwrap()
+        .with_write_unit(media.blocking());
+    let root = b.volume().root();
+    let times = NewTimes::default();
+    b.create_dir(root, "more", &times).unwrap();
+    let data = Data { len: 5000, seed: 9 };
+    b.create_file(root, "later.bin", Arc::new(DataSource(data)), 5000, &times)
+        .unwrap();
+    b.plan().unwrap()
+}
+
+fn tree_with_second() -> Op {
+    let mut op = tree();
+    op.steps.push(Step::Folder("more".into()));
+    op.steps.push(Step::Create(
+        "later.bin".into(),
+        Data { len: 5000, seed: 9 },
+    ));
+    op
+}
+
+/// What a disc shows after power came back: nothing written, an unfinished disc, or a volume that
+/// opens: its tree is the whole first burn, or (second burn) the first tree or the whole of both.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    Blank,
+    Unfinished,
+    /// A cut so early that the volume's anchor (sector 256) was not written: the disc holds some
+    /// blocks and nothing that says UDF yet. The app can only call it an incomplete burn.
+    NoVolume,
+    /// The new volume of the first burn, committed before its files (a cut between the two parts of
+    /// the plan): it opens, empty.
+    Empty,
+    First,
+    Both,
+}
+
+fn look(drive: &Drive, media: Media, label: &str) -> Seen {
+    let last = match drive.capacity() {
+        Ok(c) => u64::from(c.last_lba),
+        Err(_) => return Seen::Blank,
+    };
+    let source: Arc<dyn BlockSource> = Arc::new(drive.source().unwrap());
+    match mount_recorded(source.clone(), last) {
+        Ok(udf) => {
+            let root = udf.root();
+            let later = udf.lookup(root, "later.bin").unwrap().is_some();
+            if udf.lookup(root, "tiny").unwrap().is_none() && !later {
+                // Nothing of the first burn's files: the volume must be empty, not part-filled.
+                assert!(
+                    udf.lookup(root, "atlas").unwrap().is_none(),
+                    "{media:?} {label}"
+                );
+                assert!(
+                    udf.lookup(root, "empty").unwrap().is_none(),
+                    "{media:?} {label}"
+                );
+                let report = check_append(source, last).unwrap();
+                assert!(
+                    report.is_clean(),
+                    "{media:?} {label}: {:?}",
+                    report.problems
+                );
+                return Seen::Empty;
+            }
+            let want = if later { tree_with_second() } else { tree() };
+            let diffs = ops::verify(&udf, &want.after(), false, &[]);
+            assert!(diffs.is_empty(), "{media:?} {label}: {diffs:?}");
+            let report = check_append(source, last).unwrap();
+            assert!(
+                report.is_clean(),
+                "{media:?} {label}: {:?}",
+                report.problems
+            );
+            if later { Seen::Both } else { Seen::First }
+        }
+        Err(e) if atlas_udf::is_unfinished_disc(&e) => Seen::Unfinished,
+        Err(e) if last < 257 && e.to_string().contains("no UDF anchor") => Seen::NoVolume,
+        Err(e) => panic!("{media:?} {label}: the disc does not open and is not unfinished: {e}"),
+    }
+}
+
+const FATES: [Survive; 4] = [
+    Survive::None,
+    Survive::All,
+    Survive::Prefix(3),
+    Survive::Prefix(21),
+];
+
+/// Power fails before every command of the first burn: the disc is blank, reported unfinished, or a
+/// complete volume; never a volume with files missing. The reader has to find its way back across
+/// blocks the drive reports as medium errors (half-written units, the CD-R pre-gap).
+#[test]
+fn a_cut_first_burn_leaves_a_blank_an_unfinished_or_a_whole_disc() {
+    for (media, blank_media) in MEDIA {
+        let plan = first_plan(blank_media);
+        let total = {
+            let (emu, drive) = fresh(media);
+            let before = emu.commands();
+            burn_plan(&drive, &plan).unwrap();
+            emu.commands() - before
+        };
+        let mut seen = std::collections::BTreeMap::new();
+        for survive in FATES {
+            for cut in 0..=total {
+                let (emu, drive) = fresh(media);
+                emu.plan_cut(cut, survive);
+                let outcome = burn_plan(&drive, &plan);
+                emu.power_on();
+                drive.wait_ready(Duration::from_secs(1)).unwrap();
+                let s = look(&drive, media, &format!("cut {cut} {survive:?}"));
+                if outcome.is_ok() {
+                    assert_eq!(s, Seen::First, "{media:?} cut {cut}: the burn finished");
+                }
+                *seen.entry(format!("{s:?}")).or_insert(0u32) += 1;
+            }
+        }
+        assert!(seen.contains_key("First"), "{media:?}: {seen:?}");
+        eprintln!("{media:?} first burn, {total} commands: {seen:?}");
+    }
+}
+
+/// Power fails before every command of an appended session: the first session's volume still
+/// opens, with the old tree, or the new session is whole.
+#[test]
+fn a_cut_second_burn_leaves_the_old_volume_or_the_new_one() {
+    for (media, blank_media) in MEDIA {
+        let plan = first_plan(blank_media);
+        let burn_first = |drive: &Drive| burn_plan(drive, &plan).unwrap();
+        let total = {
+            let (emu, drive) = fresh(media);
+            burn_first(&drive);
+            let second = second_plan(&drive, media);
+            let before = emu.commands();
+            burn_plan(&drive, &second).unwrap();
+            emu.commands() - before
+        };
+        let mut seen = std::collections::BTreeMap::new();
+        for survive in FATES {
+            for cut in 0..=total {
+                let (emu, drive) = fresh(media);
+                burn_first(&drive);
+                let second = second_plan(&drive, media);
+                emu.plan_cut(cut, survive);
+                let outcome = burn_plan(&drive, &second);
+                emu.power_on();
+                drive.wait_ready(Duration::from_secs(1)).unwrap();
+                let s = look(&drive, media, &format!("second, cut {cut} {survive:?}"));
+                assert!(
+                    matches!(s, Seen::First | Seen::Both),
+                    "{media:?} cut {cut} {survive:?}: {s:?}"
+                );
+                if outcome.is_ok() {
+                    assert_eq!(s, Seen::Both, "{media:?} cut {cut}: the burn finished");
+                }
+                *seen.entry(format!("{s:?}")).or_insert(0u32) += 1;
+            }
+        }
+        assert!(seen.contains_key("Both") && seen.contains_key("First"));
+        eprintln!("{media:?} second burn, {total} commands: {seen:?}");
     }
 }

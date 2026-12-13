@@ -105,7 +105,7 @@ impl Drop for WindowsTransport {
 }
 
 impl Transport for WindowsTransport {
-    fn execute(&self, cdb: &[u8], data: Data<'_>, timeout: Duration) -> io::Result<Completion> {
+    fn execute(&self, cdb: &[u8], mut data: Data<'_>, timeout: Duration) -> io::Result<Completion> {
         if cdb.is_empty() || cdb.len() > 16 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -134,10 +134,13 @@ impl Transport for WindowsTransport {
                 bounce[at..at + len].copy_from_slice(b);
             }
         }
-        let buffer: *mut c_void = match &data {
+        // The pointer the drive fills comes from a mutable borrow; the one it only reads (`Out`)
+        // is a shared slice's pointer cast to the API's `*mut`, and the driver does not write
+        // through it for a data-out command.
+        let buffer: *mut c_void = match &mut data {
             Data::None => std::ptr::null_mut(),
             _ if !direct => bounce[at..].as_mut_ptr().cast(),
-            Data::In(b) => b.as_ptr().cast_mut().cast(),
+            Data::In(b) => b.as_mut_ptr().cast(),
             Data::Out(b) => b.as_ptr().cast_mut().cast(),
         };
 
