@@ -52,3 +52,7 @@ pub trait Transport: Send + Sync {
         64 * 1024
     }
 }
+
+/// Windows pass-through on `\\.\CdRomN`.
+#[cfg(windows)]
+pub mod windows;

@@ -10,7 +10,8 @@ Talk to CD, DVD and Blu-ray drives with MMC commands over SCSI pass-through, and
 | Emulated drive (`testkit`) for all nine media: CD-R (track pre-gap, session lead-out and lead-in), CD-RW (32-block packets), DVD-R (reserved tracks), DVD+R, DVD+RW, DVD-RW, DVD-RAM, BD-R, BD-RE, with a volatile write cache, padding of the last unit, power cuts | yes | Rules from the MMC-6 draft as read; not measured on a drive. |
 | `burn`: lock the tray, speed, write parameters, reserve (DVD-R), chunks, flush and next-address check before the commit, close, unlock | yes | The next writable address is always the drive's: a plan that does not start there is refused. |
 | `Drive::target()`: a `BlockTarget` for overwrite discs (whole write units, a part-written unit read first) | yes | |
-| Windows (`IOCTL_SCSI_PASS_THROUGH_DIRECT`), Linux (`SG_IO`), macOS (IOKit) transports | not yet | |
+| Windows transport (`IOCTL_SCSI_PASS_THROUGH_DIRECT` on `\\.\CdRomN` or a drive letter) | yes | Needs the handle opened with write access; no administrator rights for a mounted ISO's virtual drive. `examples/probe.rs` sends read-only commands. |
+| Linux (`SG_IO`), macOS (IOKit) transports | not yet | |
 
 Writing is only ever a call to `Drive::write`; opening a drive and reading its state sends read-only commands.
 
