@@ -4,9 +4,13 @@
 //! A burn: one stream of chunks written to a disc the way its media wants them, then closed.
 //!
 //! The stream is plan-agnostic: `(first block, whole blocks, commit)` triples in ascending, contiguous
-//! order, the same shape as `atlas-udf`'s `AppendPlan::stream` hands out. The first chunk with
-//! `commit` set is preceded by a flush (SYNCHRONIZE CACHE), so everything before it is on the disc
-//! before the part that makes it reachable (the volume's VAT) is written.
+//! order, the same shape as `atlas-udf`'s `AppendPlan::stream` hands out. On DVD+R and BD-R the
+//! first chunk with `commit` set is preceded by a flush (SYNCHRONIZE CACHE), so everything before it
+//! is on the disc before the part that makes it reachable (the volume's VAT) is written. **Not on CD-R
+//! and DVD-R**: MMC-3 (5.38) says a flush during a write there forces an under-run (track at once pads
+//! or ends the track, incremental recording links), so those two are written as one uninterrupted
+//! stream and flushed once at the end (Julian, 2026-12-13); the drive records a track in order, so the
+//! commit still lands after its data, and the next writable address is checked after the last flush.
 //!
 //! The tray is locked for the whole burn and unlocked on every way out, errors included.
 
@@ -101,8 +105,9 @@ pub fn prepare(drive: &Drive) -> Result<DriveState> {
 ///
 /// Sequential media (write once): the first chunk must start at the drive's next writable address,
 /// and the first chunk of the commit must still be at the drive's next writable address after the
-/// flush, else [`Error::Misaligned`] (the drive padded the last unit: the plan was not aligned to the
-/// media's write unit). Overwrite media: every chunk starts and ends on a write unit.
+/// flush (DVD+R and BD-R; on CD-R and DVD-R the address is checked after the last flush instead, see
+/// the module), else [`Error::Misaligned`] (the drive padded the last unit: the plan was not aligned
+/// to the media's write unit). Overwrite media: every chunk starts and ends on a write unit.
 pub fn burn<P>(drive: &Drive, options: BurnOptions, produce: P) -> Result<BurnReport>
 where
     P: FnOnce(u32, &mut dyn FnMut(u64, &[u8], bool) -> Result<()>) -> Result<()>,
@@ -204,6 +209,7 @@ where
     let mut first: Option<u64> = None;
     let mut next = 0u64;
     let mut committed = false;
+    let mid_flush = !matches!(media, Media::CdR | Media::DvdR);
     produce(max_blocks, &mut |at, data, commit| {
         if data.is_empty() || !data.len().is_multiple_of(SECTOR) {
             return Err(Error::InvalidArgument("a chunk is whole blocks"));
@@ -231,8 +237,11 @@ where
         }
         if commit && !committed {
             committed = true;
-            drive.sync()?;
-            if sequential {
+            // A flush here would end the track on CD-R and link on DVD-R: write straight on.
+            if mid_flush {
+                drive.sync()?;
+            }
+            if sequential && mid_flush {
                 let now = drive.state()?;
                 let nwa = now
                     .track
@@ -254,6 +263,23 @@ where
 
     let first_block = first.ok_or(Error::InvalidArgument("nothing to burn"))?;
     drive.sync()?;
+    if sequential && !mid_flush {
+        // The address the commit was planned for could only be checked now, after the one flush.
+        let nwa = drive
+            .state()?
+            .track
+            .and_then(|t| t.next_writable)
+            .map(u64::from)
+            .ok_or(Error::Malformed("the drive gave no next writable address"))?;
+        // The drive pads a last unit that is not whole; anything else moved the address.
+        let padded = next.div_ceil(unit) * unit;
+        if nwa != next && nwa != padded {
+            return Err(Error::Misaligned {
+                wanted: next,
+                next: nwa,
+            });
+        }
+    }
     let mut finished = false;
     if sequential {
         drive.close(Close::Track(track_number))?;

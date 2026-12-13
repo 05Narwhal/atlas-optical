@@ -83,6 +83,10 @@ struct State {
     /// Added to the next writable address by each flush that has data. Zero on every media as
     /// modelled; a test sets it to prove the burner reads the address from the drive.
     flush_gap: u64,
+    /// CD-R and DVD-R: a flush with data in the cache forced an under-run (MMC-3 5.38: track at once
+    /// pads or ends the track, incremental recording links); the next write is refused until the
+    /// track is closed.
+    under_run: bool,
     pad_on_sync: bool,
     commands: u64,
     cut: Option<Cut>,
@@ -141,6 +145,7 @@ impl EmulatedDrive {
             gaps: Vec::new(),
             track_gap: 0,
             flush_gap: 0,
+            under_run: false,
             pad_on_sync: true,
             commands: 0,
             cut: None,
@@ -187,6 +192,8 @@ impl EmulatedDrive {
     pub fn power_on(&self) {
         let mut s = self.state();
         s.dead = false;
+        // A power cycle ends an under-run (the drive starts from what is on the disc).
+        s.under_run = false;
         s.cut = None;
         s.locked = false;
         s.attention = true;
@@ -601,7 +608,11 @@ impl EmulatedDrive {
             }
             op::WRITE_10 => Self::write(s, media, cdb, data),
             op::SYNCHRONIZE_CACHE => {
+                let had_data = !s.cache.is_empty();
                 s.flush(Survive::All);
+                if had_data && matches!(media, Media::CdR | Media::DvdR) {
+                    s.under_run = true;
+                }
                 Ok(Completion::good(0))
             }
             op::CLOSE_TRACK_SESSION => Self::close(s, media, cdb),
@@ -784,6 +795,10 @@ impl EmulatedDrive {
             return check(Sense::new(key::ILLEGAL_REQUEST, 0x21, 0));
         }
         if s.sequential() {
+            if s.under_run {
+                // INVALID ADDRESS FOR WRITE: the run-out and link blocks of the under-run took the place.
+                return check(Sense::new(key::ILLEGAL_REQUEST, 0x21, 0));
+            }
             if lba != s.nwa {
                 return check(Sense::new(key::ILLEGAL_REQUEST, 0x21, 2));
             }
@@ -813,6 +828,7 @@ impl EmulatedDrive {
 
     fn close(s: &mut State, media: Media, cdb: &[u8]) -> io::Result<Completion> {
         s.flush(Survive::All);
+        s.under_run = false;
         if !s.sequential() {
             return Ok(Completion::good(0));
         }

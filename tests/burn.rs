@@ -271,8 +271,10 @@ fn a_second_burn_starts_where_the_drive_says_not_where_the_last_one_ended() {
     assert_eq!(back, data(2, 5));
 }
 
-/// A drive that adds blocks when it flushes (link blocks) moves the commit's address; the burn
-/// finds out from the drive and stops before the commit is written, on every sequential media.
+/// A drive that adds blocks when it flushes (link blocks) moves the address. DVD+R and BD-R are
+/// flushed before the commit, so the burn finds out from the drive and stops before the commit is
+/// written; CD-R and DVD-R are not flushed mid-stream (a flush there forces an under-run, MMC-3 5.38),
+/// so the commit is written and the address is found moved after the one flush at the end.
 #[test]
 fn a_flush_that_adds_blocks_is_found_by_asking_the_drive() {
     for media in MEDIA.iter().filter(|m| m.model() == WriteModel::Sequential) {
@@ -280,13 +282,39 @@ fn a_flush_that_adds_blocks_is_found_by_asking_the_drive() {
         let (emu, drive) = disc(*media);
         emu.set_flush_gap(7);
         let err = run(&drive, &chunks(unit), false).unwrap_err();
+        let at_the_end = matches!(media, Media::CdR | Media::DvdR);
+        let wanted = if at_the_end { 4 * unit } else { 3 * unit };
         match err {
-            Error::Misaligned { wanted, next } => {
-                assert_eq!((wanted, next), (3 * unit, 3 * unit + 7), "{media:?}")
+            Error::Misaligned { wanted: w, next } => {
+                assert_eq!((w, next), (wanted, wanted + 7), "{media:?}")
             }
             other => panic!("{media:?}: {other}"),
         }
         assert!(!emu.tray_locked(), "{media:?}");
+    }
+}
+
+/// MMC-3 5.38: on CD-R and DVD-R a flush while writing forces an under-run and the next write is
+/// refused; the burn never flushes mid-stream on those two, DVD+R and BD-R are unaffected.
+#[test]
+fn a_flush_in_the_middle_of_a_cd_r_or_dvd_r_write_ends_the_write() {
+    for media in [Media::CdR, Media::DvdR, Media::DvdPlusR, Media::BdR] {
+        let unit = unit_of(media);
+        let (_emu, drive) = disc(media);
+        if media == Media::DvdR {
+            drive.reserve_track(unit as u32 * 2).unwrap();
+        }
+        drive.write(0, &data(unit, 1)).unwrap();
+        drive.sync().unwrap();
+        let next = u64::from(drive.state().unwrap().track.unwrap().next_writable.unwrap());
+        let second = drive.write(next, &data(unit, 2));
+        match media {
+            Media::CdR | Media::DvdR => assert!(
+                matches!(&second, Err(Error::Check { .. })),
+                "{media:?}: {second:?}"
+            ),
+            _ => second.unwrap(),
+        }
     }
 }
 
