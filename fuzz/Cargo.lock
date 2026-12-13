@@ -20,6 +20,7 @@ name = "atlas-optical"
 version = "26.1.0-a"
 dependencies = [
  "atlas-fs-core",
+ "libc",
  "windows-sys",
 ]
 

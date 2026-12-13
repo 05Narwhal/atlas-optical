@@ -25,6 +25,10 @@ atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_IscsiDisc", "Win32_System_IO"] }
 
+# The Linux pass-through transport: one ioctl (libc, MIT OR Apache-2.0, in the app's tree already).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [lints.rust]
 # The pass-through transports (`transport/*`) allow it for their system calls, each block with a SAFETY comment.
 unsafe_code = "deny"

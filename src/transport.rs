@@ -56,3 +56,11 @@ pub trait Transport: Send + Sync {
 /// Windows pass-through on `\\.\CdRomN`.
 #[cfg(windows)]
 pub mod windows;
+
+/// Linux pass-through on `/dev/sr*` (or a SCSI disk) with `SG_IO`.
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+/// macOS: not written yet, see the module.
+#[cfg(target_os = "macos")]
+pub mod macos;

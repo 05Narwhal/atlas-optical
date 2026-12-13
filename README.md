@@ -11,7 +11,8 @@ Talk to CD, DVD and Blu-ray drives with MMC commands over SCSI pass-through, and
 | `burn`: lock the tray, speed, write parameters, reserve (DVD-R), chunks, flush and next-address check before the commit, close, unlock | yes | The next writable address is always the drive's: a plan that does not start there is refused. |
 | `Drive::target()`: a `BlockTarget` for overwrite discs (whole write units, a part-written unit read first) | yes | |
 | Windows transport (`IOCTL_SCSI_PASS_THROUGH_DIRECT` on `\\.\CdRomN` or a drive letter) | yes | Needs the handle opened with write access; no administrator rights for a mounted ISO's virtual drive. `examples/probe.rs` sends read-only commands. |
-| Linux (`SG_IO`), macOS (IOKit) transports | not yet | |
+| Linux transport (`SG_IO` on `/dev/sr*` or any SCSI node) | yes | The node's own permissions decide who may open it (usually the `cdrom` group). Measured read-only on WSL's virtual SCSI disks; no real burner reached. |
+| macOS transport (IOKit) | no | `MacTransport::open` answers `Unsupported`. |
 
 Writing is only ever a call to `Drive::write`; opening a drive and reading its state sends read-only commands.
 

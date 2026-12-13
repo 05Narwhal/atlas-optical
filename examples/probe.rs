@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
-//! Read-only look at a drive: `probe \\.\CdRom0` (Windows) or `probe /dev/sr0` (Linux). Sends
+//! Read-only look at a drive: `probe \\.\CdRom0` (Windows) or `probe /dev/sr0` (Linux; macOS has no transport). Sends
 //! INQUIRY, GET CONFIGURATION, READ DISC INFORMATION, READ TRACK INFORMATION and READ CAPACITY and
 //! prints what came back; never a write command. A second argument `rw` opens the handle with
 //! write access (SPTD needs it), still sending read-only commands.
@@ -26,7 +26,18 @@ fn main() {
             std::process::exit(1);
         }
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let transport = match atlas_optical::transport::linux::LinuxTransport::open(
+        &path,
+        std::env::args().nth(2).as_deref() == Some("rw"),
+    ) {
+        Ok(t) => Arc::new(t),
+        Err(e) => {
+            println!("open {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
     let transport: Arc<dyn atlas_optical::Transport> = {
         eprintln!("no transport on this system yet: {path}");
         std::process::exit(2);
