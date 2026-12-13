@@ -320,3 +320,81 @@ fn a_dvd_r_burn_needs_its_length_and_reserves_exactly_that() {
         Some(80)
     );
 }
+
+/// A DVD-R burn that fails or is cut after RESERVE TRACK must not leave the next burn refused: a
+/// failed burn closes its own reservation, and a burn that finds one left by a cut closes it first.
+#[test]
+fn a_dvd_r_reservation_does_not_outlive_a_failed_or_cut_burn() {
+    let unit = 16;
+    let list = chunks(unit);
+    // A failure inside the stream (a gap the burn refuses) after the reservation was made.
+    let (emu, drive) = disc(Media::DvdR);
+    let err = burn(
+        &drive,
+        BurnOptions {
+            expected_blocks: Some(5 * unit),
+            ..BurnOptions::default()
+        },
+        |_m, sink| {
+            sink(0, &data(unit, 1), false)?;
+            sink(3 * unit, &data(unit, 2), true)
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    assert!(!emu.tray_locked());
+    assert!(!drive.state().unwrap().track.unwrap().reserved);
+    let nwa = u64::from(drive.state().unwrap().track.unwrap().next_writable.unwrap());
+    assert_eq!(nwa % unit, 0);
+    let payload = data(unit, 5);
+    burn(
+        &drive,
+        BurnOptions {
+            expected_blocks: Some(unit),
+            ..BurnOptions::default()
+        },
+        |_m, sink| sink(nwa, &payload, true),
+    )
+    .unwrap();
+
+    // A cut before every command: the next burn, started where the drive says, goes through.
+    let total = {
+        let (emu, drive) = disc(Media::DvdR);
+        let before = emu.commands();
+        run(&drive, &list, false).unwrap();
+        emu.commands() - before
+    };
+    for cut in 0..=total {
+        for survive in [
+            Survive::None,
+            Survive::All,
+            Survive::Prefix(unit as usize + 5),
+        ] {
+            let (emu, drive) = disc(Media::DvdR);
+            emu.plan_cut(cut, survive);
+            let _ = run(&drive, &list, false);
+            emu.power_on();
+            drive.wait_ready(Duration::from_secs(1)).unwrap();
+            let nwa = u64::from(
+                atlas_optical::prepare(&drive)
+                    .unwrap()
+                    .track
+                    .unwrap()
+                    .next_writable
+                    .unwrap(),
+            );
+            let payload = data(unit, 9);
+            burn(
+                &drive,
+                BurnOptions {
+                    expected_blocks: Some(unit),
+                    ..BurnOptions::default()
+                },
+                |_m, sink| sink(nwa, &payload, true),
+            )
+            .unwrap_or_else(|e| panic!("cut {cut} {survive:?}: {e}"));
+            let state = drive.state().unwrap();
+            assert!(!state.track.unwrap().reserved, "cut {cut} {survive:?}");
+        }
+    }
+}

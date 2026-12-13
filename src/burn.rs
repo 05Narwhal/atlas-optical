@@ -73,6 +73,26 @@ pub fn write_params_for(media: Media, state: &DriveState) -> WriteParams {
     }
 }
 
+/// Reads the drive's state for planning a burn, first closing a reserved track nothing was written
+/// to (what a DVD-R burn that was cut or failed leaves: the drive refuses a second reservation
+/// until it is closed). Closing pads the track with zeros, as it would have been; the space was
+/// lost when it was reserved, and it moves the next writable address, so **plan the burn's
+/// addresses from the state this returns**. [`burn`] does the same first, and fails with
+/// [`Error::Misaligned`] if the plan was made from an older state.
+pub fn prepare(drive: &Drive) -> Result<DriveState> {
+    let mut state = drive.state()?;
+    if let Some(stale) = state.track.as_ref().filter(|t| t.reserved) {
+        drive.close(Close::Track(stale.track))?;
+        state = drive.state()?;
+        if state.track.as_ref().is_some_and(|t| t.reserved) {
+            return Err(Error::Unsupported(
+                "the disc has a reserved track that will not close",
+            ));
+        }
+    }
+    Ok(state)
+}
+
 /// Writes a stream to the disc in `drive` and closes what it wrote.
 ///
 /// `produce` is called once with the most blocks it should hand over at a time and the sink to
@@ -87,7 +107,7 @@ pub fn burn<P>(drive: &Drive, options: BurnOptions, produce: P) -> Result<BurnRe
 where
     P: FnOnce(u32, &mut dyn FnMut(u64, &[u8], bool) -> Result<()>) -> Result<()>,
 {
-    let state = drive.state()?;
+    let state = prepare(drive)?;
     if !state.can_write() {
         return Err(Error::Unsupported("this drive or disc cannot be written"));
     }
@@ -117,6 +137,55 @@ where
         let _ = drive.set_max_speed();
     }
     drive.set_write_params(&write_params_for(media, &state))?;
+    let mut reserved_here = false;
+    let result = run(
+        drive,
+        options,
+        &Plan {
+            media,
+            unit,
+            sequential,
+            start_wanted,
+            track_number,
+        },
+        &mut reserved_here,
+        produce,
+    );
+    if result.is_err() && reserved_here {
+        // A failed burn must not leave its reservation behind: the next burn would be refused
+        // until someone closed it. Best effort: the drive may be gone.
+        let _ = drive.sync();
+        let _ = drive.close(Close::Track(track_number));
+    }
+    result
+}
+
+/// What `burn` worked out before it locked the tray.
+struct Plan {
+    media: Media,
+    unit: u64,
+    sequential: bool,
+    start_wanted: u64,
+    track_number: u16,
+}
+
+fn run<P>(
+    drive: &Drive,
+    options: BurnOptions,
+    plan: &Plan,
+    reserved_here: &mut bool,
+    produce: P,
+) -> Result<BurnReport>
+where
+    P: FnOnce(u32, &mut dyn FnMut(u64, &[u8], bool) -> Result<()>) -> Result<()>,
+{
+    let Plan {
+        media,
+        unit,
+        sequential,
+        start_wanted,
+        track_number,
+    } = *plan;
     if media == Media::DvdR {
         // The track's size is fixed before the first write; the drive pads what is not written.
         let blocks = options.expected_blocks.ok_or(Error::InvalidArgument(
@@ -126,6 +195,7 @@ where
         drive.reserve_track(
             u32::try_from(reserved).map_err(|_| Error::InvalidArgument("the burn is too long"))?,
         )?;
+        *reserved_here = true;
     }
 
     let max_blocks = u32::try_from(drive.max_transfer() / SECTOR)

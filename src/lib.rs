@@ -28,7 +28,7 @@ pub mod mmc;
 pub mod sense;
 pub mod transport;
 
-pub use burn::{BurnOptions, BurnReport, burn};
+pub use burn::{BurnOptions, BurnReport, burn, prepare};
 pub use drive::{Drive, DriveSource, DriveState, DriveTarget, Ready};
 pub use error::{Error, Result};
 pub use media::{Media, WriteModel};

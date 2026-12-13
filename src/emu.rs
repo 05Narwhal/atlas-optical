@@ -746,7 +746,8 @@ impl EmulatedDrive {
         let blank = s.nwa == s.open_start && s.open_start == 0 && s.tracks.is_empty();
         a[2] = n as u8;
         a[3] = (s.sessions_closed + 1) as u8;
-        a[6] = if blank { 0x40 } else { 0 };
+        // RT (reserved track, bit 7) and Blank (bit 6).
+        a[6] = if blank { 0x40 } else { 0 } | if s.reserved_end.is_some() { 0x80 } else { 0 };
         a[7] = 1 | if s.last_recorded().is_some() { 2 } else { 0 };
         put(&mut a, 8, &(s.open_start as u32).to_be_bytes());
         put(&mut a, 12, &(s.nwa as u32).to_be_bytes());

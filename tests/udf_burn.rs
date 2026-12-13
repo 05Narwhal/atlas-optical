@@ -430,3 +430,82 @@ fn a_cut_second_burn_leaves_the_old_volume_or_the_new_one() {
         eprintln!("{media:?} second burn, {total} commands: {seen:?}");
     }
 }
+
+/// Every operation kind through a burn: the appended session overwrites a file, renames one,
+/// moves one into a folder, removes one and creates a file and a folder, then the disc opens at
+/// its new last block with exactly that tree. The image is dumped for `udfinfo` and a kernel mount
+/// (`ATLAS_OPTICAL_DUMP`).
+#[test]
+fn an_appended_session_of_every_operation_kind_burns_and_reads_back() {
+    for (media, blank_media) in MEDIA {
+        let (emu, drive) = fresh(media);
+        burn_plan(&drive, &first_plan(blank_media)).unwrap();
+        let last = u64::from(drive.capacity().unwrap().last_lba);
+        let next = u64::from(drive.state().unwrap().track.unwrap().next_writable.unwrap());
+        let source: Arc<dyn BlockSource> = Arc::new(drive.source().unwrap());
+        let mut b = mount_append(source, last, next, BLOCKS)
+            .unwrap()
+            .with_write_unit(media.blocking());
+        let root = b.volume().root();
+        let times = NewTimes::default();
+        let atlas = b.volume().lookup(root, "atlas").unwrap().unwrap();
+        let one = b.volume().lookup(atlas, "one.txt").unwrap().unwrap();
+        let new_one = Data {
+            len: 7000,
+            seed: 11,
+        };
+        b.overwrite(one, Arc::new(DataSource(new_one)), new_one.len, &times)
+            .unwrap();
+        b.remove(atlas, "mid.bin").unwrap();
+        b.rename(root, "tiny", root, "tiny.renamed").unwrap();
+        b.rename(root, "empty", atlas, "empty").unwrap();
+        let fresh_file = Data {
+            len: 20_000,
+            seed: 12,
+        };
+        b.create_file(
+            atlas,
+            "new.bin",
+            Arc::new(DataSource(fresh_file)),
+            fresh_file.len,
+            &times,
+        )
+        .unwrap();
+        b.create_dir(root, "more", &times).unwrap();
+        let plan = b.plan().unwrap();
+        assert_eq!(plan.first_sector, next, "{media:?}");
+        burn_plan(&drive, &plan).unwrap_or_else(|e| panic!("{media:?}: {e}"));
+
+        let last2 = u64::from(drive.capacity().unwrap().last_lba);
+        let source: Arc<dyn BlockSource> = Arc::new(drive.source().unwrap());
+        let udf = mount_recorded(source.clone(), last2).unwrap();
+        let want = Op {
+            name: "every kind",
+            setup: vec![],
+            steps: vec![
+                Step::Folder("atlas".into()),
+                Step::Create("atlas/one.txt".into(), new_one),
+                Step::Create("atlas/empty".into(), Data { len: 0, seed: 4 }),
+                Step::Create("atlas/new.bin".into(), fresh_file),
+                Step::Create("tiny.renamed".into(), Data { len: 100, seed: 3 }),
+                Step::Folder("more".into()),
+            ],
+            heavy: false,
+        };
+        let diffs = ops::verify(&udf, &want.after(), false, &[]);
+        assert!(diffs.is_empty(), "{media:?}: {diffs:?}");
+        let report = check_append(source, last2).unwrap();
+        assert!(report.is_clean(), "{media:?}: {:?}", report.problems);
+        dump(
+            &format!("{media:?}-ops").to_lowercase(),
+            &emu,
+            &drive,
+            &[
+                ("atlas/one.txt", new_one),
+                ("atlas/empty", Data { len: 0, seed: 4 }),
+                ("atlas/new.bin", fresh_file),
+                ("tiny.renamed", Data { len: 100, seed: 3 }),
+            ],
+        );
+    }
+}
