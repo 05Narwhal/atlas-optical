@@ -304,14 +304,14 @@ fn a_dvd_r_burn_needs_its_length_and_reserves_exactly_that() {
     assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
     // 70 blocks are rounded up to five ECC blocks; the disc then ends there.
     let (_emu, drive) = disc(Media::DvdR);
-    let list = vec![(0, data(70, 1), true)];
+    let payload = data(70, 1);
     let r = burn(
         &drive,
         BurnOptions {
             expected_blocks: Some(70),
             ..BurnOptions::default()
         },
-        |_m, sink| sink(0, &list[0].1, true),
+        |_m, sink| sink(0, &payload, true),
     )
     .unwrap();
     assert_eq!(r.end_block, 70);
