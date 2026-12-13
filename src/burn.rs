@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Julian A. Loy.
+
+//! A burn: one stream of chunks written to a disc the way its media wants them, then closed.
+//!
+//! The stream is plan-agnostic: `(first block, whole blocks, commit)` triples in ascending, contiguous
+//! order, the same shape as `atlas-udf`'s `AppendPlan::stream` hands out. The first chunk with
+//! `commit` set is preceded by a flush (SYNCHRONIZE CACHE), so everything before it is on the disc
+//! before the part that makes it reachable (the volume's VAT) is written.
+//!
+//! The tray is locked for the whole burn and unlocked on every way out, errors included.
+
+use crate::drive::{Drive, DriveState};
+use crate::error::{Error, Result};
+use crate::media::{Media, WriteModel};
+use crate::mmc::{Close, SECTOR, WriteParams};
+
+/// What a burn is told.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BurnOptions {
+    /// Close the disc for good after the burn ("Finish disc"). Off: the disc stays appendable where
+    /// the media allows it.
+    pub finish_disc: bool,
+    /// Do not ask for the highest speed (a test of the slow path).
+    pub keep_speed: bool,
+}
+
+/// What a burn did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BurnReport {
+    /// First block written.
+    pub first_block: u64,
+    /// One past the last block written.
+    pub end_block: u64,
+    /// The disc was closed for good.
+    pub finished: bool,
+}
+
+/// Lets the tray open again when it goes out of scope.
+struct TrayLock<'a>(&'a Drive);
+
+impl<'a> TrayLock<'a> {
+    fn new(drive: &'a Drive) -> Result<Self> {
+        drive.prevent_removal(true)?;
+        Ok(Self(drive))
+    }
+}
+
+impl Drop for TrayLock<'_> {
+    fn drop(&mut self) {
+        // A drive that is gone cannot unlock; there is nothing more to do about it.
+        let _ = self.0.prevent_removal(false);
+    }
+}
+
+/// The write parameters a burn sets, from the media and the write model.
+pub fn write_params_for(media: Media, state: &DriveState) -> WriteParams {
+    let cd = matches!(media, Media::CdR | Media::CdRw);
+    let overwrite = media.model() == WriteModel::Overwrite;
+    WriteParams {
+        // CD-R is written track at once (1); DVD-R, DVD+R and BD-R incrementally (0); rewritable
+        // media take packet writes (0) at their fixed size.
+        write_type: u8::from(media == Media::CdR),
+        burn_free: true,
+        test_write: false,
+        // Keep the disc open for another session unless the caller finishes it.
+        multi_session: 3,
+        fixed_packet: overwrite && cd,
+        packet_size: if overwrite && cd { state.blocking } else { 0 },
+    }
+}
+
+/// Writes a stream to the disc in `drive` and closes what it wrote.
+///
+/// `produce` is called once with the most blocks it should hand over at a time and the sink to
+/// hand them to; it returns when the stream is complete. The sink takes `(first block, data,
+/// commit)`; `data` is whole blocks.
+///
+/// Sequential media (write once): the first chunk must start at the drive's next writable address,
+/// and the first chunk of the commit must still be at the drive's next writable address after the
+/// flush, else [`Error::Misaligned`] (the drive padded the last unit: the plan was not aligned to the
+/// media's write unit). Overwrite media: every chunk starts and ends on a write unit.
+pub fn burn<P>(drive: &Drive, options: BurnOptions, produce: P) -> Result<BurnReport>
+where
+    P: FnOnce(u32, &mut dyn FnMut(u64, &[u8], bool) -> Result<()>) -> Result<()>,
+{
+    let state = drive.state()?;
+    if !state.can_write() {
+        return Err(Error::Unsupported("this drive or disc cannot be written"));
+    }
+    let media = state
+        .media
+        .ok_or(Error::Unsupported("no writable disc in the drive"))?;
+    let sequential = media.model() == WriteModel::Sequential;
+    let unit = u64::from(state.blocking.max(1));
+    let track = state
+        .track
+        .as_ref()
+        .ok_or(Error::Unsupported("the disc has no track to write to"))?;
+    let start_wanted = if sequential {
+        u64::from(
+            track
+                .next_writable
+                .ok_or(Error::Malformed("the drive gave no next writable address"))?,
+        )
+    } else {
+        0
+    };
+    let track_number = track.track;
+
+    let _lock = TrayLock::new(drive)?;
+    if !options.keep_speed {
+        // Some drives refuse a speed they do not have; they write at their own then.
+        let _ = drive.set_max_speed();
+    }
+    drive.set_write_params(&write_params_for(media, &state))?;
+
+    let max_blocks = u32::try_from(drive.max_transfer() / SECTOR)
+        .unwrap_or(u32::MAX)
+        .max(1);
+    let mut first: Option<u64> = None;
+    let mut next = 0u64;
+    let mut committed = false;
+    produce(max_blocks, &mut |at, data, commit| {
+        if data.is_empty() || !data.len().is_multiple_of(SECTOR) {
+            return Err(Error::InvalidArgument("a chunk is whole blocks"));
+        }
+        let blocks = (data.len() / SECTOR) as u64;
+        match first {
+            None => {
+                if sequential && at != start_wanted {
+                    return Err(Error::Misaligned {
+                        wanted: at,
+                        next: start_wanted,
+                    });
+                }
+                if !sequential && (!at.is_multiple_of(unit) || !blocks.is_multiple_of(unit)) {
+                    return Err(Error::InvalidArgument(
+                        "an overwrite write starts and ends on a write unit",
+                    ));
+                }
+                first = Some(at);
+            }
+            Some(_) if at != next && sequential => {
+                return Err(Error::InvalidArgument("chunks are contiguous"));
+            }
+            Some(_) => {}
+        }
+        if commit && !committed {
+            committed = true;
+            drive.sync()?;
+            if sequential {
+                let now = drive.state()?;
+                let nwa = now
+                    .track
+                    .and_then(|t| t.next_writable)
+                    .map(u64::from)
+                    .ok_or(Error::Malformed("the drive gave no next writable address"))?;
+                if nwa != at {
+                    return Err(Error::Misaligned {
+                        wanted: at,
+                        next: nwa,
+                    });
+                }
+            }
+        }
+        drive.write(at, data)?;
+        next = at + blocks;
+        Ok(())
+    })?;
+
+    let first_block = first.ok_or(Error::InvalidArgument("nothing to burn"))?;
+    drive.sync()?;
+    let mut finished = false;
+    if sequential {
+        drive.close(Close::Track(track_number))?;
+        if options.finish_disc {
+            drive.close(Close::Finalize)?;
+            finished = true;
+        }
+    }
+    Ok(BurnReport {
+        first_block,
+        end_block: next,
+        finished,
+    })
+}

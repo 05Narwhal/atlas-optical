@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The burn session on the emulated drive, for every media it models: order of operations, the
+//! tray, the alignment check before the commit, and a power cut before every command.
+
+#![cfg(feature = "testkit")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use atlas_optical::emu::{EmulatedDrive, Survive};
+use atlas_optical::mmc::SECTOR;
+use atlas_optical::sense::key;
+use atlas_optical::{BurnOptions, Drive, Error, Media, WriteModel, burn};
+
+const BLOCKS: u64 = 2048;
+
+const MEDIA: [Media; 5] = [
+    Media::DvdPlusR,
+    Media::DvdPlusRw,
+    Media::DvdRw,
+    Media::DvdRam,
+    Media::BdRe,
+];
+
+fn data(blocks: u64, seed: u8) -> Vec<u8> {
+    (0..blocks as usize * SECTOR)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn disc(media: Media) -> (Arc<EmulatedDrive>, Drive) {
+    let emu = Arc::new(EmulatedDrive::new(media, BLOCKS).unwrap());
+    let drive = Drive::new(emu.clone());
+    drive.wait_ready(Duration::from_secs(1)).unwrap();
+    (emu, drive)
+}
+
+/// Three chunks of whole units, the last one the commit.
+fn chunks(unit: u64) -> Vec<(u64, Vec<u8>, bool)> {
+    vec![
+        (0, data(2 * unit, 1), false),
+        (2 * unit, data(unit, 2), false),
+        (3 * unit, data(unit, 3), true),
+    ]
+}
+
+fn run(drive: &Drive, list: &[(u64, Vec<u8>, bool)], finish: bool) -> atlas_optical::Result<()> {
+    burn(
+        drive,
+        BurnOptions {
+            finish_disc: finish,
+            keep_speed: false,
+        },
+        |_max, sink| {
+            for (at, d, commit) in list {
+                sink(*at, d, *commit)?;
+            }
+            Ok(())
+        },
+    )
+    .map(|_| ())
+}
+
+fn unit_of(media: Media) -> u64 {
+    u64::from(media.blocking())
+}
+
+#[test]
+fn a_burn_writes_in_order_closes_and_leaves_the_tray_free() {
+    for media in MEDIA {
+        let unit = unit_of(media);
+        let list = chunks(unit);
+        let (emu, drive) = disc(media);
+        run(&drive, &list, false).unwrap();
+        assert!(!emu.tray_locked(), "{media:?}");
+        for (at, d, _) in &list {
+            let mut back = vec![0u8; d.len()];
+            drive.read(*at, &mut back).unwrap();
+            assert_eq!(&back, d, "{media:?} at {at}");
+        }
+        if media.model() == WriteModel::Sequential {
+            let t = drive.state().unwrap();
+            assert_eq!(
+                t.label(),
+                "DVD+R, 1.2 GB free, appendable".replace("1.2 GB", &t.label()[7..13])
+            );
+            assert_eq!(t.track.unwrap().next_writable, Some(4 * unit as u32));
+        }
+    }
+}
+
+#[test]
+fn finish_disc_closes_a_write_once_disc_for_good() {
+    let (_emu, drive) = disc(Media::DvdPlusR);
+    run(&drive, &chunks(16), true).unwrap();
+    let st = drive.state().unwrap();
+    assert!(!st.can_write());
+    let err = burn(&drive, BurnOptions::default(), |_, sink| {
+        sink(64, &data(16, 9), true)
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err}");
+}
+
+#[test]
+fn a_commit_that_the_flush_would_move_is_refused_before_it_is_written() {
+    let (emu, drive) = disc(Media::DvdPlusR);
+    // 20 blocks, then the commit at 20: the flush pads to 32, so the commit would land at 32.
+    let list = vec![(0, data(20, 1), false), (20, data(12, 2), true)];
+    let err = run(&drive, &list, false).unwrap_err();
+    match err {
+        Error::Misaligned { wanted, next } => assert_eq!((wanted, next), (20, 32)),
+        other => panic!("{other}"),
+    }
+    assert!(err_text().contains("not aligned"));
+    assert!(!emu.tray_locked(), "the tray is free after an error");
+    // Nothing of the commit reached the disc.
+    assert_eq!(
+        drive.state().unwrap().track.unwrap().next_writable,
+        Some(32)
+    );
+}
+
+fn err_text() -> String {
+    Error::Misaligned { wanted: 1, next: 2 }.to_string()
+}
+
+#[test]
+fn a_failed_write_frees_the_tray() {
+    for media in MEDIA {
+        let unit = unit_of(media);
+        let (emu, drive) = disc(media);
+        // More than the disc holds: the drive refuses the last write.
+        let list = vec![(0, data(unit, 1), false), (unit, data(BLOCKS, 2), true)];
+        assert!(run(&drive, &list, false).is_err(), "{media:?}");
+        assert!(!emu.tray_locked(), "{media:?}");
+    }
+}
+
+#[test]
+fn a_gap_in_a_write_once_stream_is_refused() {
+    let (_emu, drive) = disc(Media::DvdPlusR);
+    let list = vec![(0, data(16, 1), false), (32, data(16, 2), true)];
+    assert!(matches!(
+        run(&drive, &list, false),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn rewritable_media_refuse_a_write_off_the_unit() {
+    for media in MEDIA.iter().filter(|m| m.model() == WriteModel::Overwrite) {
+        let (_emu, drive) = disc(*media);
+        let list = vec![(1, data(unit_of(*media), 1), true)];
+        assert!(matches!(
+            run(&drive, &list, false),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}
+
+/// A power cut before every command of a burn, with each fate of the unsynced blocks, on every
+/// media. Afterwards the disc has no half-unit that reads as data, the drive's next writable
+/// address is on a unit boundary, it is still writable, and **if the commit reads back whole, every
+/// earlier chunk does too** (the flush before the commit).
+#[test]
+fn a_cut_before_every_command_never_shows_a_commit_without_its_data() {
+    for media in MEDIA {
+        let unit = unit_of(media);
+        let list = chunks(unit);
+        let total = {
+            let (emu, drive) = disc(media);
+            let before = emu.commands();
+            run(&drive, &list, false).unwrap();
+            emu.commands() - before
+        };
+        assert!(total >= 8, "{media:?}: {total} commands");
+        for survive in [
+            Survive::None,
+            Survive::All,
+            Survive::Prefix(3),
+            Survive::Prefix(unit as usize + 5),
+        ] {
+            for cut in 0..=total {
+                let (emu, drive) = disc(media);
+                emu.plan_cut(cut, survive);
+                let outcome = run(&drive, &list, false);
+                assert_eq!(
+                    outcome.is_err(),
+                    cut + 1 < total, // the last command is the unlock, whose failure is ignored
+                    "{media:?} cut {cut} {survive:?}"
+                );
+                emu.power_on();
+                drive.wait_ready(Duration::from_secs(1)).unwrap();
+                assert!(!emu.tray_locked() || outcome.is_ok());
+                let whole = |at: u64, expect: &[u8]| {
+                    let mut back = vec![0u8; expect.len()];
+                    match drive.read(at, &mut back) {
+                        Ok(()) => back == expect,
+                        // A half-written unit is a medium error; past the end of what is recorded
+                        // on write-once media, an illegal request. Neither is data.
+                        Err(Error::Check { sense, .. }) => {
+                            assert!(
+                                matches!(sense.key, key::MEDIUM_ERROR | key::ILLEGAL_REQUEST),
+                                "{media:?} cut {cut}: {sense}"
+                            );
+                            false
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                let commit_ok = whole(list[2].0, &list[2].1);
+                if commit_ok {
+                    for (at, d, _) in &list[..2] {
+                        assert!(
+                            whole(*at, d),
+                            "{media:?} cut {cut} {survive:?}: the commit is there without its data"
+                        );
+                    }
+                }
+                if media.model() == WriteModel::Sequential {
+                    let nwa =
+                        u64::from(drive.state().unwrap().track.unwrap().next_writable.unwrap());
+                    assert_eq!(nwa % unit, 0, "{media:?} cut {cut} {survive:?}");
+                    drive.write(nwa, &data(unit, 7)).unwrap();
+                } else {
+                    drive.write(6 * unit, &data(unit, 7)).unwrap();
+                }
+            }
+        }
+    }
+}

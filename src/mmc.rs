@@ -759,7 +759,10 @@ impl WriteParams {
         d[10] = (u8::from(self.burn_free) << 6)
             | (u8::from(self.test_write) << 4)
             | (self.write_type & 0x0f);
-        d[11] = ((self.multi_session & 3) << 6) | (u8::from(self.fixed_packet) << 5) | 0x01;
+        // Track mode: 4 is uninterrupted data (track at once), 5 incremental data (packet writing);
+        // never 1, audio with pre-emphasis.
+        let track_mode = if self.write_type == 1 { 4 } else { 5 };
+        d[11] = ((self.multi_session & 3) << 6) | (u8::from(self.fixed_packet) << 5) | track_mode;
         // Data block type 8: mode 1, 2048 bytes.
         d[12] = 8;
         d[18..22].copy_from_slice(&self.packet_size.to_be_bytes());

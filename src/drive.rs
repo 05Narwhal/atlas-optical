@@ -345,6 +345,11 @@ impl Drive {
             .map(|_| ())
     }
 
+    /// The most bytes one command moves on this transport.
+    pub fn max_transfer(&self) -> usize {
+        self.transport.max_transfer()
+    }
+
     /// Asks for the highest write speed (SET CD SPEED, which every drive takes).
     pub fn set_max_speed(&self) -> Result<()> {
         self.run(&mmc::set_cd_speed(0xffff, 0xffff), Data::None, SHORT)

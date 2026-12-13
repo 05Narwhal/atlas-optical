@@ -36,6 +36,14 @@ pub enum Error {
     InvalidArgument(&'static str),
     /// The drive did not become ready (or finish) within the bound.
     Timeout(&'static str),
+    /// A burn's data is not where the drive will put it: the plan was made for another address, or
+    /// the drive moved the next writable address (padding the last write unit when it flushed).
+    Misaligned {
+        /// The block the plan wants to write next.
+        wanted: u64,
+        /// The block the drive says it will write next.
+        next: u64,
+    },
 }
 
 /// The result of a drive operation.
@@ -58,6 +66,10 @@ impl fmt::Display for Error {
             Self::Unsupported(what) => write!(f, "not supported by this drive or disc: {what}"),
             Self::InvalidArgument(what) => write!(f, "invalid request: {what}"),
             Self::Timeout(what) => write!(f, "timed out waiting for the drive: {what}"),
+            Self::Misaligned { wanted, next } => write!(
+                f,
+                "the commit is at block {wanted}, but the drive's next writable address is {next} after the flush: the plan is not aligned to the media's write unit"
+            ),
         }
     }
 }

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use atlas_fs_core::io::block::BlockSource;
-use atlas_optical::emu::{EmulatedDrive, Survive};
+use atlas_optical::emu::EmulatedDrive;
 use atlas_optical::mmc::{Close, DiscStatus, SECTOR, SessionStatus};
 use atlas_optical::sense::key;
 use atlas_optical::{Drive, Error, Media, Ready};
@@ -235,66 +235,4 @@ fn the_disc_is_a_block_source_for_any_byte_range() {
 fn media_whose_rules_are_not_modelled_are_refused_not_guessed() {
     assert!(EmulatedDrive::new(Media::CdR, 1000).is_err());
     assert!(EmulatedDrive::new(Media::BdR, 1000).is_err());
-}
-
-/// A cut before every command of a burn, with each fate of the unsynced blocks: the disc is
-/// whatever was synced, padded to the unit, and nothing the host wrote after the last sync is
-/// half-there.
-#[test]
-fn a_cut_at_every_command_leaves_what_was_synced() {
-    // The burn: three chunks, each synced, then close the track.
-    let chunks = [data(20, 1), data(16, 2), data(7, 3)];
-    let run = |drive: &Drive| -> atlas_optical::Result<()> {
-        let mut at = 0u64;
-        for c in &chunks {
-            drive.write(at, c)?;
-            at += (c.len() / SECTOR) as u64;
-            drive.sync()?;
-            // The next write follows the drive's padded address.
-            at = at.div_ceil(16) * 16;
-        }
-        drive.close(Close::Track(1))
-    };
-    // Count the commands of an uncut burn.
-    let (emu, drive) = dvd_plus_r();
-    let before = emu.commands();
-    run(&drive).unwrap();
-    let total = emu.commands() - before;
-    assert!(total >= 7);
-    for survive in [Survive::None, Survive::All, Survive::Prefix(3)] {
-        for cut in 0..=total {
-            let (emu, drive) = dvd_plus_r();
-            emu.plan_cut(cut, survive);
-            let outcome = run(&drive);
-            assert_eq!(outcome.is_err(), cut < total, "cut {cut} {survive:?}");
-            emu.power_on();
-            drive.wait_ready(std::time::Duration::from_secs(1)).unwrap();
-            let st = drive.state().unwrap();
-            let t = st.track.unwrap();
-            let nwa = u64::from(t.next_writable.unwrap());
-            assert_eq!(
-                nwa % 16,
-                0,
-                "the drive recovers on a unit boundary (cut {cut} {survive:?})"
-            );
-            // Whatever the drive says it holds reads back; the first chunk, once synced, is whole.
-            let mut back = vec![0u8; nwa as usize * SECTOR];
-            if nwa > 0 {
-                drive.read(0, &mut back).unwrap();
-            }
-            if nwa >= 20 && survive != Survive::Prefix(3) {
-                assert_eq!(
-                    &back[..20 * SECTOR],
-                    &chunks[0][..],
-                    "cut {cut} {survive:?}"
-                );
-            }
-            // A burn that ran to the end shows its three chunks at their padded addresses.
-            if cut == total {
-                assert_eq!(&back[32 * SECTOR..48 * SECTOR], &chunks[1][..]);
-            }
-            // The disc is still writable at the address it reports.
-            drive.write(nwa, &data(16, 7)).unwrap();
-        }
-    }
 }

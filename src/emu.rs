@@ -50,6 +50,8 @@ struct State {
     writer: bool,
     blocks: u64,
     durable: HashMap<u64, Vec<u8>>,
+    /// Write units a cut left half old and half new: they read as a medium error until rewritten.
+    damaged: std::collections::HashSet<u64>,
     /// Unsynced blocks in write order.
     cache: Vec<(u64, Vec<u8>)>,
     /// Sequential media: the next writable address (counting unsynced writes).
@@ -108,6 +110,7 @@ impl EmulatedDrive {
             writer: true,
             blocks,
             durable: HashMap::new(),
+            damaged: std::collections::HashSet::new(),
             cache: Vec::new(),
             nwa: 0,
             synced: 0,
@@ -182,6 +185,11 @@ impl EmulatedDrive {
     pub fn blocks(&self) -> u64 {
         self.state().blocks
     }
+
+    /// Whether the tray is locked (PREVENT ALLOW MEDIUM REMOVAL).
+    pub fn tray_locked(&self) -> bool {
+        self.state().locked
+    }
 }
 
 impl State {
@@ -209,12 +217,29 @@ impl State {
             Survive::All => self.cache.len(),
             Survive::Prefix(n) => n.min(self.cache.len()),
         };
+        let full = take == self.cache.len();
         let cache = std::mem::take(&mut self.cache);
         let mut top = None;
+        let unit = self.unit();
+        let (mut kept, mut dropped) = (Vec::new(), Vec::new());
         for (i, (lba, data)) in cache.into_iter().enumerate() {
             if i < take {
                 self.durable.insert(lba, data);
                 top = Some(lba);
+                kept.push(lba / unit);
+                // A whole write of a unit mends it (writes to overwrite media are whole units).
+                if full {
+                    self.damaged.remove(&(lba / unit));
+                }
+            } else {
+                dropped.push(lba / unit);
+            }
+        }
+        // A DVD ECC block or BD cluster that was only partly written cannot be read: neither old
+        // nor new.
+        for u in kept {
+            if dropped.contains(&u) {
+                self.damaged.insert(u);
             }
         }
         if self.sequential() {
@@ -495,6 +520,10 @@ impl EmulatedDrive {
                 let readable = if s.sequential() { s.nwa } else { s.blocks };
                 if lba + n > readable {
                     return check(Sense::new(key::ILLEGAL_REQUEST, 0x21, 0));
+                }
+                let unit = u64::from(media.blocking());
+                if (lba / unit..=(lba + n - 1) / unit).any(|u| s.damaged.contains(&u)) {
+                    return check(Sense::new(key::MEDIUM_ERROR, 0x11, 0));
                 }
                 for (i, chunk) in buf.chunks_mut(SECTOR).enumerate() {
                     match s.block(lba + i as u64) {

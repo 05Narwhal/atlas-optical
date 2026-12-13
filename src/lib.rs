@@ -18,6 +18,7 @@
 //! Nothing here writes unless the caller calls [`Drive::write`]; opening a drive and reading its
 //! state sends read-only commands.
 
+pub mod burn;
 pub mod drive;
 #[cfg(feature = "testkit")]
 pub mod emu;
@@ -27,6 +28,7 @@ pub mod mmc;
 pub mod sense;
 pub mod transport;
 
+pub use burn::{BurnOptions, BurnReport, burn};
 pub use drive::{Drive, DriveSource, DriveState, Ready};
 pub use error::{Error, Result};
 pub use media::{Media, WriteModel};
