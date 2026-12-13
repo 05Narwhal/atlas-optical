@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atlas_fs_core::error::{Error as CoreError, Result as CoreResult};
-use atlas_fs_core::io::block::{BlockSource, check_range};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 
 use crate::error::{Error, Result};
 use crate::media::Media;
@@ -403,6 +403,111 @@ impl Drive {
             drive: self.clone(),
             blocks: cap.blocks(),
         })
+    }
+}
+
+impl Drive {
+    /// The disc of an overwrite medium (CD-RW, DVD+RW, DVD-RW, DVD-RAM, BD-RE) as a block target:
+    /// byte-addressed writes, done as whole write units (32 blocks on a CD-RW, 16 on a DVD, 32 on a
+    /// BD-RE) with the neighbouring bytes of a part-written unit read first. A write-once disc is
+    /// burned, not written to a block at a time, and is refused here.
+    pub fn target(&self) -> Result<DriveTarget> {
+        let state = self.state()?;
+        let media = state
+            .media
+            .ok_or(Error::Unsupported("no disc in the drive"))?;
+        if media.is_write_once() {
+            return Err(Error::Unsupported(
+                "a write-once disc is burned, it has no block target",
+            ));
+        }
+        if !state.can_write() {
+            return Err(Error::Unsupported("this drive cannot write this disc"));
+        }
+        let unit = u64::from(state.blocking.max(1));
+        let source = self.source()?;
+        Ok(DriveTarget { source, unit })
+    }
+}
+
+/// An overwrite disc as a [`BlockTarget`]: every write reaches the drive as whole write units, so
+/// a drive that wants 32-block packets only ever gets them. A write that starts or ends inside a
+/// unit reads that unit first and writes it back whole; a cut between the read and the write
+/// leaves the unit as it was (the write is one command).
+pub struct DriveTarget {
+    source: DriveSource,
+    unit: u64,
+}
+
+impl BlockSource for DriveTarget {
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.source.sector_size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> CoreResult<()> {
+        self.source.read_at(offset, buf)
+    }
+}
+
+impl BlockTarget for DriveTarget {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> CoreResult<()> {
+        check_range(offset, buf.len(), self.len())?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let ub = self.unit * SECTOR as u64;
+        let end = offset + buf.len() as u64;
+        let drive = &self.source.drive;
+        let block = |at: u64| at / SECTOR as u64;
+        // Units entirely inside the write go straight from `buf`, in runs; a unit the write covers
+        // only in part is read, patched and written whole.
+        let write_run = |from: u64, to: u64| -> CoreResult<()> {
+            if to > from {
+                let (s, e) = ((from - offset) as usize, (to - offset) as usize);
+                drive
+                    .write(block(from), &buf[s..e])
+                    .map_err(CoreError::from)?;
+            }
+            Ok(())
+        };
+        let edge = |unit_start: u64| -> CoreResult<()> {
+            let mut unit = vec![0u8; ub as usize];
+            drive
+                .read(block(unit_start), &mut unit)
+                .map_err(CoreError::from)?;
+            let (from, to) = (offset.max(unit_start), end.min(unit_start + ub));
+            let into = (from - unit_start) as usize;
+            let n = (to - from) as usize;
+            unit[into..into + n].copy_from_slice(&buf[(from - offset) as usize..][..n]);
+            drive
+                .write(block(unit_start), &unit)
+                .map_err(CoreError::from)
+        };
+        let last_unit = (end - 1) / ub * ub;
+        let mut run: Option<u64> = None;
+        let mut u = offset / ub * ub;
+        while u <= last_unit {
+            if offset <= u && end >= u + ub {
+                run.get_or_insert(u);
+            } else {
+                if let Some(from) = run.take() {
+                    write_run(from, u)?;
+                }
+                edge(u)?;
+            }
+            u += ub;
+        }
+        if let Some(from) = run {
+            write_run(from, last_unit + ub)?;
+        }
+        Ok(())
+    }
+    fn flush(&self) -> CoreResult<()> {
+        self.source.drive.sync().map_err(CoreError::from)
     }
 }
 

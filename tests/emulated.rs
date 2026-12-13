@@ -352,3 +352,84 @@ fn a_cd_rw_takes_whole_packets_of_32_anywhere_and_again() {
     drive.read(64, &mut back).unwrap();
     assert_eq!(back, data(32, 2));
 }
+
+const OVERWRITE: [Media; 5] = [
+    Media::CdRw,
+    Media::DvdRw,
+    Media::DvdRam,
+    Media::DvdPlusRw,
+    Media::BdRe,
+];
+
+#[test]
+fn a_drive_target_writes_any_byte_range_as_whole_units() {
+    use atlas_fs_core::io::block::BlockTarget;
+    for media in OVERWRITE {
+        let unit = media.blocking() as usize;
+        let (_emu, drive) = new_drive(media, BLOCKS);
+        let t = drive.target().unwrap();
+        let ub = unit * SECTOR;
+        // A model of the disc in plain bytes.
+        let mut model = vec![0u8; BLOCKS as usize * SECTOR];
+        let mut put = |at: usize, len: usize, seed: u8| {
+            let d: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_add(seed)).collect();
+            t.write_at(at as u64, &d).unwrap();
+            model[at..at + len].copy_from_slice(&d);
+        };
+        put(0, ub * 3, 1); // whole units
+        put(100, 5000, 2); // inside one unit, unaligned both ends
+        put(ub - 10, 20, 3); // straddles two units
+        put(ub * 2 + 7, ub * 2, 4); // unaligned start, unaligned end, two whole units between
+        put(ub * 5, ub, 5); // exactly one unit
+        put(ub * 6 + 1, 1, 6); // one byte
+        t.flush().unwrap();
+        let mut back = vec![0u8; model.len()];
+        t.read_at(0, &mut back).unwrap();
+        assert!(back == model, "{media:?}");
+        // The edges are bounds-checked, empty writes are fine, nothing grows the disc.
+        assert!(t.write_at(model.len() as u64 - 1, &[1, 2]).is_err());
+        t.write_at(5, &[]).unwrap();
+        assert!(t.set_len(10).is_err());
+    }
+}
+
+#[test]
+fn a_drive_target_refuses_write_once_discs_and_read_only_drives() {
+    let (_emu, drive) = new_drive(Media::DvdPlusR, BLOCKS);
+    assert!(matches!(drive.target(), Err(Error::Unsupported(_))));
+    let emu = Arc::new(EmulatedDrive::new(Media::BdRe, BLOCKS).unwrap().read_only());
+    let drive = Drive::new(emu);
+    drive.wait_ready(std::time::Duration::from_secs(1)).unwrap();
+    assert!(matches!(drive.target(), Err(Error::Unsupported(_))));
+}
+
+/// Power fails between the read of a part-written unit and its write: the unit is as it was.
+#[test]
+fn a_cut_between_the_read_and_the_write_leaves_the_unit_as_it_was() {
+    use atlas_fs_core::io::block::BlockTarget;
+    use atlas_optical::emu::Survive;
+    for media in OVERWRITE {
+        let ub = media.blocking() as usize * SECTOR;
+        let (emu, drive) = new_drive(media, BLOCKS);
+        let t = drive.target().unwrap();
+        let old = data(media.blocking() as usize, 1);
+        t.write_at(0, &old).unwrap();
+        t.flush().unwrap();
+        // Command 0 is the read; the write is the next one and never arrives.
+        emu.plan_cut(1, Survive::All);
+        assert!(t.write_at(100, &[9u8; 50]).is_err(), "{media:?}");
+        emu.power_on();
+        drive.wait_ready(std::time::Duration::from_secs(1)).unwrap();
+        let mut back = vec![0u8; ub];
+        drive.read(0, &mut back).unwrap();
+        assert_eq!(back, old, "{media:?}");
+        // The same write goes through afterwards.
+        let t = drive.target().unwrap();
+        t.write_at(100, &[9u8; 50]).unwrap();
+        t.flush().unwrap();
+        drive.read(0, &mut back).unwrap();
+        assert_eq!(&back[100..150], &[9u8; 50][..]);
+        assert_eq!(&back[..100], &old[..100]);
+        assert_eq!(&back[150..], &old[150..]);
+    }
+}

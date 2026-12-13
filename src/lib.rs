@@ -29,7 +29,7 @@ pub mod sense;
 pub mod transport;
 
 pub use burn::{BurnOptions, BurnReport, burn};
-pub use drive::{Drive, DriveSource, DriveState, Ready};
+pub use drive::{Drive, DriveSource, DriveState, DriveTarget, Ready};
 pub use error::{Error, Result};
 pub use media::{Media, WriteModel};
 pub use sense::Sense;
