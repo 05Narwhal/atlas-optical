@@ -1,5 +1,7 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Julian A. Loy.
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Read-only look at a drive: `probe \\.\CdRom0` (Windows) or `probe /dev/sr0` (Linux; macOS has no transport). Sends
 //! INQUIRY, GET CONFIGURATION, READ DISC INFORMATION, READ TRACK INFORMATION and READ CAPACITY and

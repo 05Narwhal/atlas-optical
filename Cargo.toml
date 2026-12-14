@@ -1,9 +1,9 @@
 [package]
 name = "atlas-optical"
-version = "26.1.0-a"
+version = "26.1.1-a"
 edition = "2024"
 rust-version = "1.88"
-license = "GPL-3.0-or-later"
+license = "MPL-2.0"
 description = "Talk to CD, DVD and Blu-ray drives with MMC commands over SCSI pass-through (Windows, Linux, macOS): drive and media discovery, reading, sequential and random writing, closing; with an emulated drive for tests."
 repository = "https://github.com/05Narwhal/atlas-optical"
 documentation = "https://disk-atlas.julianloy.com/docs"
@@ -19,7 +19,7 @@ testkit = []
 fuzzing = []
 
 [dependencies]
-atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core" }
 
 # The Windows pass-through transport: one DeviceIoControl call (windows-sys, MIT OR Apache-2.0, in the app's tree already).
 [target.'cfg(windows)'.dependencies]
@@ -48,5 +48,5 @@ undocumented_unsafe_blocks = "deny"
 # to the emulated drive and read back. Dev only: the crate itself does not depend on UDF.
 # SHA-256 of the files in the burn test's expect.json (the version atlas-fs-core's testkit uses; MIT OR Apache-2.0).
 sha2 = { version = "0.11", default-features = false }
-atlas-udf = { version = "26.1.0-a", path = "../atlas-udf" }
-atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core", features = ["testkit"] }
+atlas-udf = { version = "26.1.1-a", path = "../atlas-udf" }
+atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core", features = ["testkit"] }
