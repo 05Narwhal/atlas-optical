@@ -19,7 +19,7 @@ testkit = []
 fuzzing = []
 
 [dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
 
 # The Windows pass-through transport: one DeviceIoControl call (windows-sys, MIT OR Apache-2.0, in the app's tree already).
 [target.'cfg(windows)'.dependencies]
@@ -49,4 +49,4 @@ undocumented_unsafe_blocks = "deny"
 # SHA-256 of the files in the burn test's expect.json (the version atlas-fs-core's testkit uses; MIT OR Apache-2.0).
 sha2 = { version = "0.11", default-features = false }
 atlas-udf = { version = "26.1.0-a", path = "../atlas-udf" }
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core", features = ["testkit"] }
