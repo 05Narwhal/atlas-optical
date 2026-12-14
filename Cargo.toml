@@ -48,5 +48,5 @@ undocumented_unsafe_blocks = "deny"
 # to the emulated drive and read back. Dev only: the crate itself does not depend on UDF.
 # SHA-256 of the files in the burn test's expect.json (the version atlas-fs-core's testkit uses; MIT OR Apache-2.0).
 sha2 = { version = "0.11", default-features = false }
-atlas-udf = { version = "26.0.3-a", path = "../atlas-udf" }
+atlas-udf = { version = "26.1.0-a", path = "../atlas-udf" }
 atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core", features = ["testkit"] }
