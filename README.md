@@ -23,3 +23,13 @@ println!("{}", state.label());
 ```
 
 Part of [Disk Atlas](https://disk-atlas.julianloy.com). GPL-3.0-or-later.
+
+## Install
+
+```toml
+[dependencies]
+atlas-optical = "26.1.0-a"
+```
+
+Versions follow `26.MAJOR.MINOR-STAGE`: the year, the major and minor version, and a stage letter (`a` alpha, `b` beta, `s` stable). Cargo treats a stage suffix as a pre-release, so name the version exactly as above.
+
