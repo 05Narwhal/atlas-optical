@@ -16,13 +16,25 @@ Talk to CD, DVD and Blu-ray drives with MMC commands over SCSI pass-through, and
 
 Writing is only ever a call to `Drive::write`; opening a drive and reading its state sends read-only commands.
 
-```rust,ignore
-let drive = atlas_optical::Drive::new(transport);
-let state = drive.state()?;
-println!("{}", state.label());
-```
-
 Part of [Disk Atlas](https://disk-atlas.julianloy.com). GPL-3.0-or-later.
+
+## Quick start
+
+```rust,no_run
+use std::sync::Arc;
+use atlas_optical::Drive;
+
+// `\\.\CdRom0` or a drive letter on Windows, `/dev/sr0` on Linux; `false` opens it read-only.
+#[cfg(windows)]
+let transport = Arc::new(atlas_optical::transport::windows::WindowsTransport::open(r"\\.\CdRom0", false)?);
+#[cfg(target_os = "linux")]
+let transport = Arc::new(atlas_optical::transport::linux::LinuxTransport::open("/dev/sr0", false)?);
+
+let drive = Drive::new(transport);
+let state = drive.state()?; // read-only commands only
+println!("{}", state.label());
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
 
 ## Install
 
